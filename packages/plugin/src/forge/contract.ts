@@ -296,7 +296,7 @@ export function mountKindOf(action: PlanAction, component: ForeignComponent): Mo
     case 'link-skill-root': return 'skill'
     case 'register-command': return 'command'
     case 'mount-mcp': return component.kind === 'mcp' && component.notStarted !== undefined ? { skipped: component.notStarted.detail } : 'mcp'
-    case 'mount-hooks': return 'hooks'
+    case 'mount-hooks': return component.kind === 'hooks' && component.notStarted !== undefined ? { skipped: component.notStarted.detail } : 'hooks'
     case 'register-agent': return 'agent'
     case 'apply-settings': return 'settings'
     case 'report-ui':

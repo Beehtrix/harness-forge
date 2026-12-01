@@ -225,6 +225,12 @@ export interface HookComponent extends ComponentBase {
    * `plugin:<plugin>:<server>`); absent when they call none. See `hookServerNeeds` for who provides them.
    */
   readonly mcpServers?: readonly string[]
+  /**
+   * Why DSH does not mount these hooks, as {@link McpComponent.notStarted} says it for a server: a handler's `command`
+   * or `args` use `${user_config.KEY}` for an option the manifest never declares, which Claude Code reports as an
+   * error. The whole configuration is left unmounted, reported as a gap.
+   */
+  readonly notStarted?: { readonly reason: 'unsupported'; readonly code: 'user-config-undeclared'; readonly detail: string }
 }
 
 /** One executable plugin component. */

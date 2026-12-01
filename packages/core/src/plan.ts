@@ -99,7 +99,9 @@ function describe(component: ForeignComponent): string {
     case 'mcp': return component.notStarted !== undefined
       ? `Leave MCP server ${component.name} unstarted: ${component.notStarted.detail}`
       : `Mount MCP server ${component.name} (${component.transport})`
-    case 'hooks': return `Mount hook bridge ${component.name} (${component.events.join(', ') || 'no events'})`
+    case 'hooks': return component.notStarted !== undefined
+      ? `Leave hook bridge ${component.name} unstarted: ${component.notStarted.detail}`
+      : `Mount hook bridge ${component.name} (${component.events.join(', ') || 'no events'})`
     case 'code': return `Load ${component.runtime} ${component.name} through its runtime shim`
     case 'ui': return `Report UI surface ${component.name} (${component.surface}); not rendered`
     case 'settings': return `Apply ${component.name}: ${component.permissions.allow.length + component.permissions.deny.length + component.permissions.ask.length} permission rule(s), ${Object.keys(component.env).length} environment variable(s)`

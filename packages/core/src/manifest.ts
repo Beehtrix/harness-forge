@@ -16,7 +16,7 @@ import {
 } from './frontmatter.js'
 import { childId, kebabCase, pluginId, uniqueName } from './naming.js'
 import { fingerprintPlugin } from './fingerprint.js'
-import { hookTableSummary, readHookEventTable } from './hook-table.js'
+import { hookTableSummary, readHookEventTable, type HookEventTable } from './hook-table.js'
 import { detectLicense } from './license.js'
 import { codexSkillPolicy } from './dialects/codex/skill-policy.js'
 import { codexMcpServer, notStartedBy } from './dialects/codex/mcp-server.js'
@@ -702,6 +702,7 @@ function addHooks(reader: LayoutReader, push: (component: HookComponent) => void
       else modules.push(resolved)
     }
     const summary = hookTableSummary(table)
+    const undeclared = undeclaredHookOptions(reader, table)
     push({
       id: childId(plugin, 'hooks', stem(path)),
       kind: 'hooks',
@@ -711,6 +712,7 @@ function addHooks(reader: LayoutReader, push: (component: HookComponent) => void
       ...summary,
       modules,
       description: `${summary.events.length} event(s)`,
+      ...(undeclared !== undefined ? { notStarted: undeclared } : {}),
     })
   }
   // Inline configurations are one component, their event groups merged in declaration order.
@@ -724,7 +726,9 @@ function addInlineHooks(reader: LayoutReader, key: string, tables: ReadonlyArray
       data[event] = Array.isArray(data[event]) && Array.isArray(groups) ? [...data[event] as unknown[], ...groups] : groups
     }
   }
-  const summary = hookTableSummary(readHookEventTable(data))
+  const table = readHookEventTable(data)
+  const summary = hookTableSummary(table)
+  const undeclared = undeclaredHookOptions(reader, table)
   if (summary.events.length === 0) reader.warn('hooks-invalid', 'inline hooks have no event groups')
   push({
     id: childId(reader.plugin, 'hooks', 'inline'),
@@ -736,7 +740,23 @@ function addInlineHooks(reader: LayoutReader, key: string, tables: ReadonlyArray
     modules: [],
     description: 'inline hook configuration',
     ...(reader.manifestFile.length > 0 ? { declaredIn: `${reader.manifestFile}#${key}` } : {}),
+    ...(undeclared !== undefined ? { notStarted: undeclared } : {}),
   })
+}
+
+/**
+ * Not started, like an MCP server (`undeclaredOptionRefs`): a handler's `command` or exec-form `args` reference an
+ * option the manifest never declares, "a `${user_config.KEY}` reference to an option the manifest doesn't declare" being
+ * an error whichever part it is in (https://code.claude.com/docs/en/plugins/manifest-reference.md#validate-the-manifest;
+ * `${user_config.KEY}` is substituted in "exec-form hook `args`", #reference-a-saved-value). Only Claude Code's
+ * manifest has `userConfig`.
+ */
+function undeclaredHookOptions(reader: LayoutReader, table: HookEventTable): HookComponent['notStarted'] {
+  if (reader.contract.id !== 'claude-code') return undefined
+  const texts = [...table.events.values()].flatMap(groups => groups.flatMap(group => group.handlers.flatMap(handler =>
+    [handler['command'], ...(Array.isArray(handler['args']) ? handler['args'] : [])].filter((text): text is string => typeof text === 'string'))))
+  const keys = undeclaredKeys(texts, declaredOptionKeys(reader.manifest))
+  return keys.length > 0 ? undeclaredOptions(keys) : undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -922,18 +942,30 @@ const USER_CONFIG_REF = /\$\{user_config\.([A-Za-z_][A-Za-z0-9_]*)\}/gu
  * `${user_config.KEY}` references in the server's `env`", #channels).
  */
 function undeclaredOptionRefs(raw: Record<string, unknown>, manifest: Record<string, unknown>, server: string): string[] {
-  const channels = Array.isArray(manifest['channels']) ? manifest['channels'].filter(isPlainObject) : []
-  const declared = new Set([manifest['userConfig'], ...channels.filter(channel => channel['server'] === server).map(channel => channel['userConfig'])]
-    .flatMap(options => isPlainObject(options) ? Object.keys(options) : []))
   const texts = ['command', 'url', 'cwd'].map(key => stringField(raw, key)).concat(stringArrayField(raw, 'args'), Object.values(stringRecord(raw['env']) ?? {}), Object.values(stringRecord(raw['headers']) ?? {}))
+  return undeclaredKeys(texts, declaredOptionKeys(manifest, server))
+}
+
+/**
+ * The option keys the manifest declares: its `userConfig`, and the `userConfig` of the channels of `server`; with no
+ * `server`, of every channel (a hook is no server's, and a key declared by a channel is not called undeclared).
+ */
+function declaredOptionKeys(manifest: Record<string, unknown>, server?: string): Set<string> {
+  const channels = Array.isArray(manifest['channels']) ? manifest['channels'].filter(isPlainObject) : []
+  return new Set([manifest['userConfig'], ...channels.filter(channel => server === undefined || channel['server'] === server).map(channel => channel['userConfig'])]
+    .flatMap(options => isPlainObject(options) ? Object.keys(options) : []))
+}
+
+/** The `${user_config.KEY}` keys the texts reference that are not declared, in order of appearance. */
+function undeclaredKeys(texts: ReadonlyArray<string | undefined>, declared: ReadonlySet<string>): string[] {
   const keys = texts.flatMap(text => text === undefined ? [] : [...text.matchAll(USER_CONFIG_REF)].map(match => match[1] ?? ''))
   return [...new Set(keys)].filter(key => !declared.has(key))
 }
 
-/** Not started: the server would run with the references as written, or ask for options the plugin never declared. */
-function undeclaredOptions(keys: readonly string[]): NonNullable<McpComponent['notStarted']> {
+/** Not started: the part would run with the references as written, or ask for options the plugin never declared. */
+function undeclaredOptions(keys: readonly string[]): NonNullable<HookComponent['notStarted']> {
   const base = notStartedBy('user-config-undeclared')
-  return { ...base, detail: base.detail.replace('${user_config.KEY}', keys.map(key => `\${user_config.${key}}`).join(', ')) }
+  return { reason: 'unsupported', code: 'user-config-undeclared', detail: base.detail.replace('${user_config.KEY}', keys.map(key => `\${user_config.${key}}`).join(', ')) }
 }
 
 /** The remote transports, which connect to a `url`. */

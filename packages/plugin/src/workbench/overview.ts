@@ -186,7 +186,7 @@ function specifics(summary: string): string {
 
 /** Why a part DSH does not run was left out: the code its own configuration or approval gave, else what the outcome said. */
 function skippedReason(component: ForeignComponent, outcome: ComponentOutcome | undefined): { code: ReasonCode; detail: string } {
-  const code = outcome?.skippedBy ?? (component.kind === 'mcp' ? component.notStarted?.code : undefined)
+  const code = outcome?.skippedBy ?? (component.kind === 'mcp' || component.kind === 'hooks' ? component.notStarted?.code : undefined)
   return code !== undefined ? { code, detail: '' } : { code: 'other', detail: outcome?.message ?? '' }
 }
 
@@ -199,7 +199,7 @@ function reasonOf(gap: Gap, component?: ForeignComponent): { code: ReasonCode; d
     case 'ui-surface': return { code: 'no-equivalent-ui', detail: '' }
     case 'unsupported-component': return { code: 'not-mapped', detail: gap.summary.replace(/ is not mapped to DSH$/u, '') }
     case 'unsupported-transport': return { code: 'unknown-transport', detail: '' }
-    case 'external-requirement': return component?.kind === 'mcp' && component.notStarted !== undefined ? skippedReason(component, undefined) : { code: 'other', detail: gap.summary }
+    case 'external-requirement': return (component?.kind === 'mcp' || component?.kind === 'hooks') && component.notStarted !== undefined ? skippedReason(component, undefined) : { code: 'other', detail: gap.summary }
     case 'runtime-failure': return { code: 'setup-failed', detail: gap.summary }
     default: return { code: 'other', detail: gap.summary }
   }

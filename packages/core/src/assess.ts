@@ -73,6 +73,17 @@ export function collectGaps(plugin: ForeignPlugin): Gap[] {
         suggestedAction: 'skip',
       })
     }
+    if (component.kind === 'hooks' && component.notStarted !== undefined) {
+      gaps.push({
+        id: `${component.id}:unsupported`,
+        componentId: component.id,
+        // The person's plugin never declared the options: an adapter written for DSH cannot supply them.
+        kind: 'external-requirement',
+        summary: `Hooks are not mounted in DSH: the configuration ${component.notStarted.detail}`,
+        detail: 'DSH does not mount them; the plugin\'s other parts still work.',
+        suggestedAction: 'skip',
+      })
+    }
     if (component.kind === 'hooks') {
       const handlers = component.handlerTypes.filter(type => !EXECUTED_HOOK_HANDLERS.has(type))
       if (handlers.length > 0) {
