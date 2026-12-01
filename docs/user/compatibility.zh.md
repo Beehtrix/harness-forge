@@ -182,7 +182,7 @@ Harness Forge 安装过的内容记录在配置档的 `.harness-forge/state.json
 | 托管连接器 | Codex 应用连接器由 OpenAI 托管，只能登录 ChatGPT 或 Codex 后使用，本地无法替代 |
 | 实验性运行时 | Claude Code mods 和 OpenCode 插件通过兼容层调用宿主 API，超出已支持部分的调用会失败；代码成功运行过之后不再显示这条 |
 | 未知传输 | 既没有命令也没有 URL 的 MCP 服务标为无法使用，不启动。OpenCode 本地服务的 `command` 数组按“可执行文件加参数”读取 |
-| 未声明的选项 | MCP 服务用 `${user_config.KEY}` 引用了 `userConfig` 和它的 channel 都没有声明的选项时，标为无法使用，不启动；Claude Code 会把它报为错误 |
+| 未声明的选项 | MCP 服务用 `${user_config.KEY}` 引用了 `userConfig` 和它的 channel 都没有声明的选项时，标为无法使用，不启动；Claude Code 会把它报为错误。hooks 文件里某个处理器的 `command` 或 `args` 引用了这样的选项时，处理方式相同：整个 hooks 文件标为无法使用，不挂载（文件里其他处理器也不会运行），缺口里会列出这些选项。插件的其他部分照常工作 |
 | `plugin.json` 里的 `statusLine` | 只提示、不迁移：Claude Code 不从那里读取。插件安装脚本写进你设置里的状态栏会迁移 |
 | 需要 ChatGPT 登录 | `auth = "chatgpt"` 的 Codex MCP 服务使用你的 ChatGPT 会话；DSH 没有，所以不启动 |
 | 输出风格 | 见上文“输出风格” |
