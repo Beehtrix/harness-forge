@@ -689,10 +689,8 @@ export interface CheckSummary {
 
 /** Tool names a summary lists per kind; the JSON report's findings keep every one. */
 export const TOOLS_PER_KIND = 10
-/** Findings of a kind that must stay in view in the summary, however many other findings there are. */
+/** Findings of a kind that stay listed per plugin in the summary, all of them, however many other findings there are. */
 export const VISIBLE_KINDS: Readonly<Partial<Record<CheckId, readonly string[]>>> = { 'host-tool-mention': ['other-harness-tool'] }
-/** The most examples of {@link VISIBLE_KINDS} a summary lists. */
-export const VISIBLE_EXAMPLES = 50
 
 /** The tools findings name, ranked by distinct plugins within each kind (undefined when no finding names one). */
 function toolRanking(findings: readonly Finding[]): CheckSummary['tools'] {
@@ -728,7 +726,7 @@ export function summarize(findings: readonly Finding[], examples = EXAMPLES_PER_
     const tools = toolRanking(ranked)
     const visible = VISIBLE_KINDS[id]
     // With a ranking, the summary lists tools, not findings; only the kinds that are real findings keep their examples.
-    const shown = tools !== undefined && visible !== undefined ? ranked.filter(finding => visible.includes(finding.kind)).slice(0, VISIBLE_EXAMPLES) : ranked.slice(0, examples)
+    const shown = tools !== undefined && visible !== undefined ? ranked.filter(finding => visible.includes(finding.kind)) : ranked.slice(0, examples)
     return {
       id,
       pluginsFailing: new Set(failing.map(finding => finding.plugin)).size,

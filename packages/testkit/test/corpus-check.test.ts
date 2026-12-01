@@ -332,6 +332,8 @@ describe('host-tool-mention precision and summary', () => {
       { kind: 'unknown-tool', tool: 'rare_helper', plugins: 1 },
     ])
     expect(check?.examples.map(example => example.plugin)).toEqual(['m!a', 'm!b'])
+    const many = Array.from({ length: 60 }, (_, index) => finding(`m!p${index}`, 'other-harness-tool', 'create_spaces_artifact'))
+    expect(summarize(many).find(item => item.id === 'host-tool-mention')?.examples).toHaveLength(60)
     const markdown = renderMarkdown({ meta: {}, sources: [], summary: summarize(findings), environment: [] })
     expect(markdown).toContain('| other-harness-tool | `create_spaces_artifact` | 2 |')
     expect(markdown).toContain('| unknown-tool | `shared_helper` | 3 |')
