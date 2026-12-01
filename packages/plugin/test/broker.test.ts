@@ -427,7 +427,7 @@ describe('HookBroker — prompts, sessions and turns', () => {
     const agent = fakeAgent()
     expect(await hooks.emit('tools/pre-execute', exec(agent, 'read', { file_path: 'a' }), allow)).toEqual({ kind: 'allow' })
     await hooks.broker.drain()
-    expect(notices(agent)).toEqual([])
+    expect(notices(agent)).toEqual([expect.objectContaining({ kind: 'hook-error', text: expect.stringMatching(/exited 2 after printing the \{"async": true\} line; an async hook cannot block/u) })])
     expect(JSON.stringify(agent.session.snapshotEvents())).not.toMatch(/"decision":"block"/u)
   })
 

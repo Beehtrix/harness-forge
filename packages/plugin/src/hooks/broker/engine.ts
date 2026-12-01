@@ -254,7 +254,12 @@ export class HookEngine {
       // The run cannot block, so no block is recorded for it; one that failed or exited 2 does not count as done for `once`.
       const { block, ...decoded } = run
       record(outcome, decoded)
-      if (agent !== undefined) this.deliverAsync(agent, source, handler as CommandHandler, occurrence.event, decoded, outcome)
+      if (agent !== undefined) {
+        this.deliverAsync(agent, source, handler as CommandHandler, occurrence.event, decoded, outcome)
+        if (outcome.exitCode === 2 && (handler as CommandHandler).asyncRewake !== true) {
+          this.notice(agent, { kind: 'hook-error', event: occurrence.event, plugin: source.pluginId, text: `[${label}] exited 2 after printing the {"async": true} line; an async hook cannot block, so the exit is ignored` })
+        }
+      }
       // A run that went through is a result with nothing to apply, so `once` hooks count it as done.
       return run.error === undefined && block === undefined
         ? { source, handler, decoded: { failed: false }, label, ...(tool !== undefined ? { toolName: tool.name } : {}) }
