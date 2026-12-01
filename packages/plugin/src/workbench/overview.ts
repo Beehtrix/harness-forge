@@ -186,7 +186,7 @@ function specifics(summary: string): string {
 
 /** Why a part DSH does not run was left out: the code its own configuration or approval gave, else what the outcome said. */
 function skippedReason(component: ForeignComponent, outcome: ComponentOutcome | undefined): { code: ReasonCode; detail: string } {
-  const code = outcome?.skippedBy ?? (component.kind === 'mcp' || component.kind === 'hooks' ? component.notStarted?.code : undefined)
+  const code = outcome?.skippedBy ?? (component.kind === 'mcp' ? component.notStarted?.code : undefined)
   return code !== undefined ? { code, detail: '' } : { code: 'other', detail: outcome?.message ?? '' }
 }
 
@@ -199,8 +199,12 @@ function reasonOf(gap: Gap, component?: ForeignComponent): { code: ReasonCode; d
     case 'ui-surface': return { code: 'no-equivalent-ui', detail: '' }
     case 'unsupported-component': return { code: 'not-mapped', detail: gap.summary.replace(/ is not mapped to DSH$/u, '') }
     case 'unsupported-transport': return { code: 'unknown-transport', detail: '' }
-    case 'external-requirement': return (component?.kind === 'mcp' || component?.kind === 'hooks') && component.notStarted !== undefined ? skippedReason(component, undefined) : { code: 'other', detail: gap.summary }
+    case 'external-requirement': return component?.kind === 'mcp' && component.notStarted !== undefined ? skippedReason(component, undefined) : { code: 'other', detail: gap.summary }
     case 'runtime-failure': return { code: 'setup-failed', detail: gap.summary }
+    // The handlers that do not start, each named by the options it uses; the other handlers of the file run.
+    case 'other': return component?.kind === 'hooks' && gap.id.endsWith(':undeclared-option')
+      ? { code: 'user-config-undeclared', detail: [...new Set((component.blockedHandlers ?? []).flatMap(handler => handler.options))].join(', ') }
+      : { code: 'other', detail: gap.summary }
     default: return { code: 'other', detail: gap.summary }
   }
 }
@@ -277,8 +281,7 @@ function stateOfPart(component: ForeignComponent, gaps: readonly Gap[], outcome:
   // The detail is the row that is off (`skills`, `mcp`, …), for the browser to name.
   if (outcome?.status === 'inactive') return { ...base, state: 'inactive', checked: false, reasons: [{ code: 'row-off', detail: /the (\S+) row is off/u.exec(outcome.message ?? '')?.[1] ?? '' }] }
   // It waits for options nobody gave yet: computed from the values as they are now, so it clears as they are saved.
-  // Hooks left unmounted for an undeclared option never start, whatever is saved: that is the reason, not a missing value.
-  if (unset.length > 0 && !(component.kind === 'hooks' && component.notStarted !== undefined)) return { ...base, state: 'needs-configuration', checked: false, reasons: [{ code: 'needs-configuration', detail: unset.join(', ') }] }
+  if (unset.length > 0) return { ...base, state: 'needs-configuration', checked: false, reasons: [{ code: 'needs-configuration', detail: unset.join(', ') }] }
   // Its hooks call servers that are not there: what is missing says why it does not work, before any run that failed
   // for that reason. A server no one provides is a gap nothing here can fill; one in the person's settings waits for
   // them, and the part works once they are migrated (this is computed afresh each time, never stored). A skill is

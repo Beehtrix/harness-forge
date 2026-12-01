@@ -73,14 +73,16 @@ export function collectGaps(plugin: ForeignPlugin): Gap[] {
         suggestedAction: 'skip',
       })
     }
-    if (component.kind === 'hooks' && component.notStarted !== undefined) {
+    if (component.kind === 'hooks' && (component.blockedHandlers ?? []).length > 0) {
+      const blocked = component.blockedHandlers ?? []
       gaps.push({
-        id: `${component.id}:unsupported`,
+        id: `${component.id}:undeclared-option`,
         componentId: component.id,
-        // The person's plugin never declared the options: an adapter written for DSH cannot supply them.
-        kind: 'external-requirement',
-        summary: `Hooks are not mounted in DSH: the configuration ${component.notStarted.detail}`,
-        detail: 'DSH does not mount them; the plugin\'s other parts still work.',
+        // Not 'external-requirement': that reads as the whole part being impossible, and the other handlers run.
+        // Neither the person nor an adapter can supply an option the plugin never declared, so it is not portable either.
+        kind: 'other',
+        summary: `Hook handler(s) not started in DSH, for an option the plugin does not declare: ${blocked.map(handler => `${handler.event} \`${handler.command}\` uses ${handler.options.join(', ')}`).join('; ')}`,
+        detail: 'Only these handlers do not start; the other handlers of the hooks run.',
         suggestedAction: 'skip',
       })
     }
