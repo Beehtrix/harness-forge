@@ -422,13 +422,20 @@ describe('HookBroker — prompts, sessions and turns', () => {
     expect(hooks.observations).toEqual([expect.objectContaining({ ok: true })])
   })
 
-  it('never lets a hook that printed the marker block, whatever its response decides', async () => {
-    const hooks = lab({ PreToolUse: [{ hooks: [node('marker-deny'), node('marker-exit2')] }] })
+  it('never lets the response of a marker hook that exits 0 block', async () => {
+    const hooks = lab({ PreToolUse: [{ hooks: [node('marker-deny')] }] })
     const agent = fakeAgent()
     expect(await hooks.emit('tools/pre-execute', exec(agent, 'read', { file_path: 'a' }), allow)).toEqual({ kind: 'allow' })
     await hooks.broker.drain()
-    expect(notices(agent)).toEqual([expect.objectContaining({ kind: 'hook-error', text: expect.stringMatching(/exited 2 after printing the \{"async": true\} line; an async hook cannot block/u) })])
+    expect(notices(agent)).toEqual([])
     expect(JSON.stringify(agent.session.snapshotEvents())).not.toMatch(/"decision":"block"/u)
+  })
+
+  it('keeps blocking when a hook that printed the marker exits 2 or is onFailure "block"', async () => {
+    const exit2 = lab({ PreToolUse: [{ hooks: [node('marker-exit2')] }] })
+    expect(await exit2.emit('tools/pre-execute', exec(fakeAgent(), 'read', { file_path: 'a' }), allow)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('no rm') })
+    const failing = lab({ PreToolUse: [{ hooks: [node('marker-context', { onFailure: 'block' })] }] })
+    expect(await failing.emit('tools/pre-execute', exec(fakeAgent(), 'read', { file_path: 'a' }), allow)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('several JSON values') })
   })
 
   it('counts a marker-only run of a once-only skill hook as done, so it runs once', async () => {

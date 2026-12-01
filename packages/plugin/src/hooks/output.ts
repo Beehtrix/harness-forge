@@ -123,10 +123,10 @@ export function decodeAsyncRun(event: string, dialect: HookDialect, run: RawRun)
  * parse failure when it makes stdout hold several JSON values). Where the marker stands, the run is read as a
  * background run: its response is the first other JSON object line, and plain text is ignored.
  *
- * As in Claude Code, a hook that prints the marker has chosen to be async, and nothing it prints or exits with
- * afterwards can block. Text a hook echoes before its own verdict already breaks that verdict there (the output
- * is then plain text or a parse failure), so honoring the marker first-line only adds no way to hide a block that
- * a hook could rely on.
+ * As in Claude Code, a hook that prints the marker has chosen to be async: its response cannot block. Harness Forge is
+ * stricter in one place: the marker only counts when the hook exits 0 and is not `onFailure: "block"`, so a hook
+ * that echoes text it does not control in front of its own verdict still blocks by exit 2 or by failing
+ * (the caller checks this; see the broker engine).
  *
  * Harness Forge reads the output after the process exits, so the hook is not detached while it runs: what it takes
  * from Claude Code's behaviour is that the run cannot block and its response is delivered like an async hook's.
