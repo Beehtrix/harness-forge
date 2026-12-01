@@ -277,7 +277,8 @@ function stateOfPart(component: ForeignComponent, gaps: readonly Gap[], outcome:
   // The detail is the row that is off (`skills`, `mcp`, …), for the browser to name.
   if (outcome?.status === 'inactive') return { ...base, state: 'inactive', checked: false, reasons: [{ code: 'row-off', detail: /the (\S+) row is off/u.exec(outcome.message ?? '')?.[1] ?? '' }] }
   // It waits for options nobody gave yet: computed from the values as they are now, so it clears as they are saved.
-  if (unset.length > 0) return { ...base, state: 'needs-configuration', checked: false, reasons: [{ code: 'needs-configuration', detail: unset.join(', ') }] }
+  // Hooks left unmounted for an undeclared option never start, whatever is saved: that is the reason, not a missing value.
+  if (unset.length > 0 && !(component.kind === 'hooks' && component.notStarted !== undefined)) return { ...base, state: 'needs-configuration', checked: false, reasons: [{ code: 'needs-configuration', detail: unset.join(', ') }] }
   // Its hooks call servers that are not there: what is missing says why it does not work, before any run that failed
   // for that reason. A server no one provides is a gap nothing here can fill; one in the person's settings waits for
   // them, and the part works once they are migrated (this is computed afresh each time, never stored). A skill is

@@ -745,7 +745,7 @@ function addInlineHooks(reader: LayoutReader, key: string, tables: ReadonlyArray
 }
 
 /**
- * Not started, like an MCP server (`undeclaredOptionRefs`): a handler's `command` or exec-form `args` reference an
+ * Not started, like an MCP server (`undeclaredOptionRefs`): a handler's `command` (or its Windows override) or exec-form `args` reference an
  * option the manifest never declares, "a `${user_config.KEY}` reference to an option the manifest doesn't declare" being
  * an error whichever part it is in (https://code.claude.com/docs/en/plugins/manifest-reference.md#validate-the-manifest;
  * `${user_config.KEY}` is substituted in "exec-form hook `args`", #reference-a-saved-value). Only Claude Code's
@@ -754,7 +754,7 @@ function addInlineHooks(reader: LayoutReader, key: string, tables: ReadonlyArray
 function undeclaredHookOptions(reader: LayoutReader, table: HookEventTable): HookComponent['notStarted'] {
   if (reader.contract.id !== 'claude-code') return undefined
   const texts = [...table.events.values()].flatMap(groups => groups.flatMap(group => group.handlers.flatMap(handler =>
-    [handler['command'], ...(Array.isArray(handler['args']) ? handler['args'] : [])].filter((text): text is string => typeof text === 'string'))))
+    [handler['command'], handler['commandWindows'], handler['command_windows'], ...(Array.isArray(handler['args']) ? handler['args'] : [])].filter((text): text is string => typeof text === 'string'))))
   const keys = undeclaredKeys(texts, declaredOptionKeys(reader.manifest))
   return keys.length > 0 ? undeclaredOptions(keys) : undefined
 }

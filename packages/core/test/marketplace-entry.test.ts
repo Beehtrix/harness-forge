@@ -291,6 +291,14 @@ describe('a hook that uses ${user_config.KEY} (manifest-reference.md#validate-th
     expect(hooksOf(plugin)).toMatchObject({ notStarted: { code: 'user-config-undeclared', detail: expect.stringContaining('${user_config.runner}') } })
   })
 
+  it('is not started when only the Windows command names an undeclared option', () => {
+    for (const field of ['commandWindows', 'command_windows']) {
+      const hooksFile = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'node', [field]: '${user_config.runner}' }] }] } })
+      const plugin = scanPlugin(tree({ '.claude-plugin/plugin.json': OTHER, 'hooks/hooks.json': hooksFile }), { source: 'claude-code' }).plugin
+      expect(hooksOf(plugin)).toMatchObject({ notStarted: { code: 'user-config-undeclared', detail: expect.stringContaining('${user_config.runner}') } })
+    }
+  })
+
   it('still runs when the option is declared, or the hook uses none', () => {
     const declared = '{"name":"p","userConfig":{"token":{"type":"string","title":"T","description":"T","sensitive":true}}}'
     expect(hooksOf(scanPlugin(tree({ '.claude-plugin/plugin.json': declared, 'hooks/hooks.json': hooks(['run.js', '${user_config.token}']) }), { source: 'claude-code' }).plugin)).not.toHaveProperty('notStarted')
