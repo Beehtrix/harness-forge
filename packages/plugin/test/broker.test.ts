@@ -52,6 +52,7 @@ process.stdin.on('end', () => {
       const hso = { hookEventName: event.hook_event_name, additionalContext: 'marker done' }
       process.stdout.write(JSON.stringify({ async: true, asyncTimeout: 1000 }) + '\\n' + JSON.stringify({ hookSpecificOutput: hso }) + '\\n'); return
     }
+    case 'marker-only': process.stdout.write('{"async": true}\\n'); return
     case 'marker-deny': process.stdout.write('{"async": true}\\n' + JSON.stringify({ decision: 'block', reason: 'too late' }) + '\\n'); return
     case 'marker-exit2': process.stdout.write('{"async": true}\\n'); process.stderr.write('no rm'); process.exit(2)
     case 'two-objects': process.stdout.write('{"a": 1}\\n{"b": 2}\\n'); return
@@ -113,6 +114,7 @@ interface LabSettings {
   readonly rules?: { allow?: string[]; deny?: string[]; ask?: string[] }
   readonly env?: Record<string, string>
   readonly disableAllHooks?: boolean
+  readonly origin?: 'plugin' | 'skill'
 }
 
 const node = (mode: string, extra: Record<string, unknown> = {}) => ({ type: 'command', command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/hook.js', mode], ...extra })
@@ -154,7 +156,7 @@ function lab(hooks: Record<string, unknown>, dialect: 'claude-code' | 'codex' = 
     hooksDisabled: () => settings.disableAllHooks === true,
   })
   const stop = broker.install()
-  broker.add({ componentId: 'demo:hooks', pluginId: 'claude-code:demo', dialect, pluginRoot: root, dataDir: root, table: parseHookTable({ hooks }), origin: 'plugin' })
+  broker.add({ componentId: 'demo:hooks', pluginId: 'claude-code:demo', dialect, pluginRoot: root, dataDir: root, table: parseHookTable({ hooks }), origin: settings.origin ?? 'plugin' })
   return {
     broker,
     emit: async (event, ...args) => listeners.get(event)?.[0]?.(...args),
@@ -426,6 +428,14 @@ describe('HookBroker — prompts, sessions and turns', () => {
     expect(await hooks.emit('tools/pre-execute', exec(agent, 'read', { file_path: 'a' }), allow)).toEqual({ kind: 'allow' })
     await hooks.broker.drain()
     expect(notices(agent)).toEqual([])
+  })
+
+  it('counts a marker-only run of a once-only skill hook as done, so it runs once', async () => {
+    const hooks = lab({ PostToolUse: [{ hooks: [node('marker-only', { once: true })] }] }, 'claude-code', { origin: 'skill' })
+    const agent = fakeAgent()
+    for (const callId of ['c1', 'c2']) await hooks.emit('tools/post-execute', exec(agent, 'read', { file_path: 'a' }, callId), { isError: false, content: [] }, accept)
+    await hooks.broker.drain()
+    expect(hooks.seen()).toHaveLength(1)
   })
 
   it('still fails a hook whose first line is not the marker and whose stdout holds several JSON values', async () => {

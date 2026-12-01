@@ -253,7 +253,10 @@ export class HookEngine {
       const decoded = decodeAsyncRun(occurrence.event, source.dialect, { ...outcome, stdout: marker.response })
       record(outcome, decoded)
       if (agent !== undefined) this.deliverAsync(agent, source, handler as CommandHandler, occurrence.event, decoded, outcome)
-      return undefined
+      // A run that went through is a result with nothing to apply, so `once` hooks count it as done; a failed one is not.
+      return decoded.error === undefined && decoded.block === undefined
+        ? { source, handler, decoded: { failed: false }, label, ...(tool !== undefined ? { toolName: tool.name } : {}) }
+        : undefined
     }
     const decoded = decodeRun(occurrence.event, source.dialect, outcome)
     record(outcome, decoded)
