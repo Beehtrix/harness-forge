@@ -70,6 +70,7 @@ export class SessionRegistry {
   /** Take one mod out of a live session: its hooks and timers, the commands it registered, the panes it opened. */
   private async unloadFrom(session: SessionMods, name: string): Promise<{ commands: number; panes: number }> {
     await session.engine.unload(name)
+    session.host.dropEnvironment(name)
     let commands = 0
     for (const [command, owner] of [...session.commandOwners]) {
       if (owner !== name) continue
@@ -222,6 +223,7 @@ export class SessionRegistry {
   close(session: SessionMods): void {
     session.surfaces.dispose()
     session.engine.dispose()
+    session.host.dropEnvironment()
     for (const withdraw of session.host.registrations) withdraw()
     for (const withdraw of session.commands.values()) withdraw()
   }

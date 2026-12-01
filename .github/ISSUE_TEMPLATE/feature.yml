@@ -1,0 +1,28 @@
+name: Feature request / 功能建议
+description: Something Harness Forge could do that it doesn't yet. / Harness Forge 还做不到、但可以做的事。
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do / 你想做什么
+      description: The task, and where Harness Forge gets in the way or falls short today. / 你要完成的事，以及现在 Harness Forge 哪里做不到。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help / 怎样会有帮助
+      description: How you imagine it working. Name the harness and its documentation if it's about a harness's format. / 你设想的做法。如果涉及某个工具的格式，请写明工具及其文档。
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives / 其他办法
+      description: Workarounds you use now, or whether an adapter or a separate DSH plugin could do it. / 现在的变通办法，或者能否用适配器、单独的 DSH 插件实现。
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing / 参与
+      options:
+        - label: I'd like to work on this. / 我愿意来做。

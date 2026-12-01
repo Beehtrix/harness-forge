@@ -10,11 +10,11 @@
  */
 import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
 import { Readable, type Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip, createInflateRaw } from 'node:zlib'
-import { HarnessError, isInside } from '@kirkchinese/harness-forge-core'
+import { HarnessError, isInside, reachesNewShare, SYMLINK_HOPS } from '@kirkchinese/harness-forge-core'
 
 /** Bounds on what one unpack or copy may write. */
 export interface TreeLimits {
@@ -35,6 +35,9 @@ export interface UnpackOptions {
   /** Aborting stops the unpack with the signal's reason. */
   readonly signal?: AbortSignal
 }
+
+/** The longest link target a tar link may name: Linux's `PATH_MAX` (4096 bytes, limits.h). */
+const TAR_LINK_TARGET_BYTES = 4096
 
 function tooLarge(what: string, limits: TreeLimits): HarnessError {
   return new HarnessError('fetch-failed', `${what} is larger than Harness Forge accepts (${String(Math.round(limits.maxBytes / 1024 / 1024))} MiB or ${String(limits.maxEntries)} files)`)
@@ -153,6 +156,12 @@ class Destination {
     mkdirSync(path, { recursive: true })
   }
 
+  /** A link that is recorded, not written: its parents are made and its path is taken, so nothing else lands there. */
+  link(path: string): void {
+    this.directory(dirname(path))
+    this.claim(path, 'file')
+  }
+
   /** A file, with its parents; created, never written over (whatever name the file system takes as the same). */
   file(path: string, data: Buffer, mode: number): void {
     // Nothing more is written once the unpack is cancelled.
@@ -203,7 +212,7 @@ function paxRecords(data: Buffer): Map<string, string> {
  * Unpack a `.tar.gz` into `dest` (which must not exist yet or be empty).
  * @returns the commit SHA a `git archive` tarball records (GitHub's pax `comment`), when there is one.
  */
-export async function extractTarGz(archive: Buffer, dest: string, options: UnpackOptions & { readonly strip?: number } = {}): Promise<{ commit?: string }> {
+export async function extractTarGz(archive: Buffer, dest: string, options: UnpackOptions & { readonly strip?: number; readonly links?: Map<string, string> } = {}): Promise<{ commit?: string }> {
   const limits = options.limits ?? REPOSITORY_LIMITS
   let tar: Buffer
   try {
@@ -222,6 +231,8 @@ export async function extractTarGz(archive: Buffer, dest: string, options: Unpac
   let bytes = 0
   let records = 0
   let longName: string | undefined
+  /** A GNU long link target (`K`), for the next member. */
+  let longLink: string | undefined
   let pax = new Map<string, string>()
   for (let offset = 0; offset + 512 <= tar.length;) {
     const header = tar.subarray(offset, offset + 512)
@@ -251,13 +262,27 @@ export async function extractTarGz(archive: Buffer, dest: string, options: Unpac
       longName = field(data, 0, data.length)
       continue
     }
+    if (type === 'K' && options.links !== undefined) {
+      longLink = field(data, 0, data.length)
+      continue
+    }
     const prefix = field(header, 345, 155)
     const name = pax.get('path') ?? longName ?? (prefix.length > 0 ? `${prefix}/${field(header, 0, 100)}` : field(header, 0, 100))
+    const linkName = pax.get('linkpath') ?? longLink ?? field(header, 157, 100)
     pax = new Map()
     longName = undefined
-    if (type !== '0' && type !== '\0' && type !== '7' && type !== '5') throw special(name)
+    longLink = undefined
+    // With `links`, a symbolic link is recorded (its path in `dest`, `/`-separated, and its target), not written.
+    const symlink = type === '2' && options.links !== undefined
+    if (type !== '0' && type !== '\0' && type !== '7' && type !== '5' && !symlink) throw special(name)
     const target = memberPath(root, name, strip)
     if (target === undefined) continue
+    if (symlink) {
+      if (Buffer.byteLength(linkName) > TAR_LINK_TARGET_BYTES) throw damaged('tar', `the link ${name} is longer than any path`)
+      out.link(target)
+      options.links!.set(relative(root, target).replace(/\\/gu, '/'), linkName)
+      continue
+    }
     if (type === '5') {
       out.directory(target)
       continue
@@ -393,12 +418,142 @@ function readPlainFile(path: string, size: number): { data: Buffer; mode: number
 }
 
 /**
- * Copy a plugin directory to `dest`, leaving out `.git` and every link (a
- * link is not followed, so nothing outside the checkout is read). The
- * directory itself must be a real directory inside `boundary`, reached through
- * no link, and so must every directory under it when it is read. Returns the
- * links and anything else that is not a regular file (a FIFO, a device) left
- * out. Used for every source, a folder on this computer included, so what is
+ * Why a link (or a special file) was left out of a copy, as a code; {@link LEFT_OUT_WORDS} says it in words.
+ * - `outside`: it resolves outside the link root, or names an absolute path a repository cannot hold.
+ * - `share`: it names a network share (Windows), never touched.
+ * - `loop`: a loop of links, or a chain longer than {@link SYMLINK_HOPS}.
+ * - `cycle`: a folder that holds the link itself, or one being copied above it: copying it would never end.
+ * - `missing`: it leads to nothing.
+ * - `special`: not a regular file, folder or link (a FIFO, a device), or a link to one.
+ * - `git`: it leads into a `.git` folder, which a copy never holds (its config can carry a clone's credentials).
+ */
+export type LeftOutReason = 'outside' | 'share' | 'loop' | 'cycle' | 'missing' | 'special' | 'git'
+
+/** The words a confirmation shows for each {@link LeftOutReason}. */
+export const LEFT_OUT_WORDS: Readonly<Record<LeftOutReason, string>> = {
+  outside: 'leads outside the plugin',
+  share: 'leads to a network share',
+  loop: 'is a loop of links',
+  cycle: 'leads to a folder that contains it',
+  missing: 'leads to nothing',
+  special: 'is not a regular file or folder',
+  git: 'leads into a .git folder',
+}
+
+/** The folder git keeps a checkout's history and config in: never copied, whether listed or reached through a link. */
+const GIT_FOLDER = '.git'
+
+/** Whether `target` (a real path inside `root`) is a `.git` folder or lies in one. */
+function insideGitFolder(root: string, target: string): boolean {
+  return relative(root, target).split(/[\\/]+/u).some(part => part.toLowerCase() === GIT_FOLDER)
+}
+
+/** One entry a copy left out, by its path in the copy. */
+export interface LeftOut {
+  readonly path: string
+  readonly reason: LeftOutReason
+}
+
+/**
+ * Links read from a git tree rather than from the file system, by absolute path in the checkout: what each one
+ * holds (its target, as git stores it). A checkout written with `core.symlinks=false` has none of them on disk.
+ */
+export type LinkTable = ReadonlyMap<string, string>
+
+/** How {@link copyTree} treats links. */
+export interface CopyOptions {
+  /**
+   * The folder a link must resolve inside to be copied: the plugin's own folder (the default), or the marketplace
+   * that holds it for an entry at a relative path, as Claude Code dereferences a link "elsewhere within the same
+   * marketplace" (https://code.claude.com/docs/en/plugins/host-marketplace.md#share-files-within-a-marketplace-with-symlinks).
+   */
+  readonly linkRoot?: string
+  /** Links taken from a git tree; any other path is read from the file system. */
+  readonly links?: LinkTable
+}
+
+/**
+ * The target of the link at `path`, or undefined when it is not one: from the table, else the file system
+ * (`lstat` and `readlink` only; nothing the link leads to is opened).
+ */
+function linkAt(path: string, links: LinkTable | undefined): string | undefined {
+  const listed = links?.get(path)
+  if (listed !== undefined) return listed
+  try {
+    return lstatSync(path).isSymbolicLink() ? readlinkSync(path) : undefined
+  } catch {
+    // Nothing there, or below a file: not a link; whether the end exists is checked once resolved.
+    return undefined
+  }
+}
+
+/** The parts of a link's target: `/` everywhere (git's form), and `\` too on Windows. */
+function targetParts(target: string): string[] {
+  return target.split(process.platform === 'win32' ? /[\\/]+/u : /\/+/u)
+}
+
+/**
+ * Where the link at `link` leads, part by part as the system resolves a path, within `root` (a real path): every
+ * link on the way is followed (from the table or the file system), and nothing outside `root` is read. Stepping
+ * above `root` is allowed only through its own real ancestors, which hold no link, so `../x/skills` written from
+ * `root/x` resolves; any other name outside `root` is `outside`.
+ */
+function resolveLink(link: string, root: string, links: LinkTable | undefined): { path: string } | { reason: LeftOutReason } {
+  const parts: string[] = []
+  let current = dirname(link)
+  let hops = 0
+  /** Put the target of the link at `at` in front of what is left to resolve, or say why it is refused at once. */
+  const expand = (at: string, target: string): LeftOutReason | undefined => {
+    if (reachesNewShare(target, root) || reachesNewShare(resolve(current, target), root)) return 'share'
+    if (isAbsolute(target) || win32.isAbsolute(target)) {
+      // A repository's link names a path on whoever checks it out; on this computer, it may name the root itself.
+      if (links?.has(at) === true) return 'outside'
+      if (target !== root && !target.startsWith(`${root}${sep}`)) return 'outside'
+      current = root
+      parts.unshift(...targetParts(target.slice(root.length)))
+      return undefined
+    }
+    parts.unshift(...targetParts(target))
+    return undefined
+  }
+  const first = expand(link, linkAt(link, links) ?? '')
+  if (first !== undefined) return { reason: first }
+  while (parts.length > 0) {
+    const part = parts.shift()!
+    if (part === '' || part === '.') continue
+    if (part === '..') {
+      current = dirname(current)
+      continue
+    }
+    const next = join(current, part)
+    // Outside `root`, only its own real ancestors (and `root`) are walked through, without reading them.
+    if (!isInside(root, next)) {
+      if (!isInside(next, root)) return { reason: 'outside' }
+      current = next
+      continue
+    }
+    const target = linkAt(next, links)
+    if (target === undefined) {
+      current = next
+      continue
+    }
+    if (++hops > SYMLINK_HOPS) return { reason: 'loop' }
+    const why = expand(next, target)
+    if (why !== undefined) return { reason: why }
+  }
+  return isInside(root, current) ? { path: current } : { reason: 'outside' }
+}
+
+/**
+ * Copy a plugin directory to `dest`, leaving out `.git`, with no link in the copy. A link whose target, resolved
+ * in full, stays inside the link root ({@link CopyOptions.linkRoot}, the plugin's folder by default) is copied as
+ * the regular file or folder it leads to, a folder by the same rules; Claude Code refuses only "a symlink that
+ * leads outside the plugin" (https://code.claude.com/docs/en/plugins/loading.md#paths-that-escape-the-plugin-directory).
+ * Every other link, and anything that is not a regular file (a FIFO, a device), is left out and returned with
+ * its reason: one leading outside the root, to a network share, round a loop, to a folder that holds it, or to
+ * nothing. Nothing outside the root is read. What links copy counts against `limits` like any other file. The
+ * directory itself must be a real directory inside `boundary`, reached through no link, and so must every
+ * directory under it when it is read. Used for every source, a folder on this computer included, so what is
  * shown and installed is this copy.
  *
  * A parent directory replaced by a link between a directory's real-path check
@@ -406,7 +561,7 @@ function readPlainFile(path: string, size: number): { data: Buffer; mode: number
  * now, on this computer, with write access to the user's own folders, which
  * could as well change the plugin's files before they are listed.
  */
-export function copyTree(source: string, dest: string, boundary: string = source, limits: TreeLimits = PLUGIN_LIMITS): string[] {
+export function copyTree(source: string, dest: string, boundary: string = source, limits: TreeLimits = PLUGIN_LIMITS, options: CopyOptions = {}): LeftOut[] {
   const top = lstatSync(source)
   if (top.isSymbolicLink() || !top.isDirectory()) throw new HarnessError('path-escape', `the plugin directory is a link or not a directory: ${relative(boundary, source) || '.'}`)
   // Through no link: its real path sits where its path says, inside the checkout.
@@ -415,37 +570,79 @@ export function copyTree(source: string, dest: string, boundary: string = source
   if ((real !== realBoundary && !isInside(realBoundary, real)) || relative(realBoundary, real) !== relative(resolve(boundary), resolve(source))) {
     throw new HarnessError('path-escape', `the plugin directory is reached through a link: ${relative(boundary, source) || '.'}`)
   }
+  const linkRoot = realpathSync(options.linkRoot ?? source)
+  if (linkRoot !== real && !isInside(linkRoot, real)) throw new HarnessError('path-escape', 'the plugin directory is outside the folder its links may lead to')
+  // The table's links by folder, so a folder lists the ones git did not write to disk; keyed by real paths.
+  const table = options.links === undefined ? undefined : new Map([...options.links].map(([path, target]) => [join(real, relative(source, path)), target] as const))
+  const tabled = new Map<string, string[]>()
+  for (const path of table?.keys() ?? []) tabled.set(dirname(path), [...(tabled.get(dirname(path)) ?? []), basename(path)])
   let bytes = 0
   let entries = 0
-  const skipped: string[] = []
-  const visit = (from: string, realFrom: string, to: string): void => {
+  const leftOut: LeftOut[] = []
+  const copyFile = (path: string, to: string, size: number): boolean => {
+    if (bytes + size > limits.maxBytes) throw tooLarge('the plugin', limits)
+    const file = readPlainFile(path, size)
+    if (file === undefined) return false
+    bytes += file.data.length
+    if (bytes > limits.maxBytes) throw tooLarge('the plugin', limits)
+    writeFileSync(to, file.data, { mode: file.mode & 0o777, flag: 'wx' })
+    return true
+  }
+  /** `chain`: the real folders being copied, this one last; a link to any of them, or above, would never end. */
+  const visit = (from: string, realFrom: string, to: string, chain: readonly string[]): void => {
     // Still where it was listed, not a link swapped in since.
     if (realpathSync(from) !== realFrom) throw new HarnessError('path-escape', `the plugin folder changed into a link while it was copied: ${relative(source, from) || '.'}`)
     mkdirSync(to, { recursive: true })
-    for (const name of readdirSync(from)) {
-      if (name === '.git') continue
-      const path = join(from, name)
-      const relativePath = relative(source, path).replace(/\\/gu, '/')
+    const names = [...new Set([...readdirSync(from), ...(tabled.get(realFrom) ?? [])])]
+    for (const name of names) {
+      if (name.toLowerCase() === GIT_FOLDER) continue
+      const path = join(realFrom, name)
+      const relativePath = relative(dest, join(to, name)).replace(/\\/gu, '/')
       entries += 1
       if (entries > limits.maxEntries) throw tooLarge('the plugin', limits)
-      const stat = lstatSync(path)
-      if (stat.isDirectory()) {
-        visit(path, join(realFrom, name), join(to, name))
+      const listed = table?.has(path) === true
+      const stat = listed ? undefined : lstatSync(path)
+      if (stat?.isDirectory() === true) {
+        visit(path, path, join(to, name), [...chain, path])
         continue
       }
-      if (stat.isFile() && bytes + stat.size > limits.maxBytes) throw tooLarge('the plugin', limits)
-      const file = stat.isFile() ? readPlainFile(path, stat.size) : undefined
-      if (file === undefined) {
-        skipped.push(relativePath)
+      if (stat?.isFile() === true) {
+        if (!copyFile(path, join(to, name), stat.size)) leftOut.push({ path: relativePath, reason: 'special' })
         continue
       }
-      bytes += file.data.length
-      if (bytes > limits.maxBytes) throw tooLarge('the plugin', limits)
-      writeFileSync(join(to, name), file.data, { mode: file.mode & 0o777, flag: 'wx' })
+      if (stat !== undefined && !stat.isSymbolicLink()) {
+        leftOut.push({ path: relativePath, reason: 'special' })
+        continue
+      }
+      const resolved = resolveLink(path, linkRoot, table)
+      if ('reason' in resolved) {
+        leftOut.push({ path: relativePath, reason: resolved.reason })
+        continue
+      }
+      if (insideGitFolder(linkRoot, resolved.path)) {
+        leftOut.push({ path: relativePath, reason: 'git' })
+        continue
+      }
+      let end
+      try {
+        end = lstatSync(resolved.path)
+      } catch {
+        leftOut.push({ path: relativePath, reason: 'missing' })
+        continue
+      }
+      if (end.isDirectory()) {
+        const target = realpathSync(resolved.path)
+        if (!isInside(linkRoot, target)) leftOut.push({ path: relativePath, reason: 'outside' })
+        else if (insideGitFolder(linkRoot, target)) leftOut.push({ path: relativePath, reason: 'git' })
+        else if (chain.some(folder => isInside(target, folder))) leftOut.push({ path: relativePath, reason: 'cycle' })
+        else visit(target, target, join(to, name), [...chain, target])
+      } else if (!end.isFile() || !copyFile(resolved.path, join(to, name), end.size)) {
+        leftOut.push({ path: relativePath, reason: 'special' })
+      }
     }
   }
-  visit(source, real, dest)
-  return skipped
+  visit(real, real, dest, [real])
+  return leftOut
 }
 
 /**
@@ -478,15 +675,15 @@ const MANIFESTS = [
   'plugin.json', 'package.json', 'opencode.json', 'opencode.jsonc', 'hooks/hooks.json', '.mcp.json',
 ] as const
 
-/** Refuse a checkout directory whose manifests (or the folders holding them) are links. */
-export function refuseLinkedManifests(dir: string): void {
+/** Refuse a checkout directory whose manifests (or the folders holding them) are links: on disk, or in `links`. */
+export function refuseLinkedManifests(dir: string, links?: LinkTable): void {
   for (const manifest of MANIFESTS) {
     let path = dir
     for (const part of manifest.split('/')) {
       path = join(path, part)
       let link: boolean
       try {
-        link = lstatSync(path).isSymbolicLink()
+        link = links?.has(resolve(path)) === true || lstatSync(path).isSymbolicLink()
       } catch {
         break
       }

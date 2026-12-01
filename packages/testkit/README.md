@@ -44,6 +44,7 @@ model requests, events and stderr there.
 | `mcp` | the stdio MCP server's tool is offered to the model and a call returns its result |
 | `user-setup` | a `~/.claude` skill loads and its `settings.json` hook runs |
 | `codex-plugin` | a Codex plugin's skill loads |
+| `codex-hooks-settings` | a Codex plugin whose only part is inline hooks (`.codex-plugin/plugin.json`, with the `hooks` wrapper) calling an `mcp_tool` on a server configured only in the sandbox's `~/.codex/config.toml`: with only the plugin migrated, the overview says the hooks need the Codex settings and nothing is called; once the settings are migrated (the plugin is not migrated again) the part works and the session's Stop calls the stub server with the filled input |
 | `instructions` | `~/.claude/CLAUDE.md`, `.claude/CLAUDE.md` and an `@import` reach the system prompt; the project `CLAUDE.md` is left to DSH and not added twice |
 | `session-import` | a Claude Code transcript imports through the plugin's Remote API, is live at once (opens without a restart) in the workspace of its directory, and continues in DSH with its history |
 | `project-trust` | a cloned project's hook is held back until the folder is trusted and runs once it is; its deny rule applies at once |
@@ -54,7 +55,7 @@ model requests, events and stderr there.
 
 ## Layout
 
-- `fixtures/claude-plugin`, `fixtures/codex-plugin`, `fixtures/claude-home/.claude`, `fixtures/sessions`, `fixtures/noop-bundle`, `fixtures/agent-skills`: the inputs.
+- `fixtures/claude-plugin` (its `mcp/server.mjs` also serves the Codex-settings check, logging calls to `E2E_MCP_LOG`), `fixtures/codex-plugin`, `fixtures/codex-hooks-plugin`, `fixtures/claude-home/.claude`, `fixtures/sessions`, `fixtures/noop-bundle`, `fixtures/agent-skills`: the inputs.
 - `lab-plugin`: the test-only DSH plugin.
 - `src/main.ts` the entry; `src/dsh.ts` sandbox, packing, profile and sessions; `src/checks.ts` the checks;
   `src/mock-llm.ts` the scripted model; `src/helpers.ts` the pure helpers.

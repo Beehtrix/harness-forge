@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { npmInstall, npmInstallArgs } from '../src/forge/npm.js'
 import { bundlerSpecs, ensureBundler, resetBundlers, rolldownBinding, ROLLDOWN_VERSION, type BundlerHost, type BundlerPlatform } from '../src/mods/bundler.js'
 import { workspaceBundler } from './workspace-bundler.js'
+import { useRealLauncher } from './launchers.js'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { dependencies: Record<string, string>; devDependencies: Record<string, string> }
 
@@ -114,6 +115,10 @@ describe('ensureBundler', () => {
 })
 
 describe('npmInstall', () => {
+  // Forge's own npm, run for real: on POSIX it is `npm` on PATH, past the launcher stubs (Windows runs npm-cli.js beside Node).
+  let restore: (() => void) | undefined
+  beforeAll(() => { restore = process.platform === 'win32' ? undefined : useRealLauncher('npm') })
+  afterAll(() => { restore?.() })
   it('installs into its own prefix, never into the DSH profile around it', async () => {
     const profile = mkdtempSync(join(tmpdir(), 'harness-forge-profile-'))
     try {

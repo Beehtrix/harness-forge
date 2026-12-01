@@ -32,6 +32,10 @@ pnpm --filter @kirkchinese/harness-forge test -- hooks   # files matching "hooks
 
 CI ([`ci.yml`](../../.github/workflows/ci.yml)) runs these on Linux, Windows and macOS.
 
+**Unit tests never start package launchers.** A launcher downloads and runs third-party code, so a test that reaches one runs a plugin for real. Every Vitest config lists [`scripts/launcher-tripwire.mjs`](../../scripts/launcher-tripwire.mjs) as global setup: it puts stubs of `npx`, `uvx`, `uv`, `bunx`, `pipx`, `docker`, `pnpm`, `yarn`, `npm`, `bun` and `deno` first on PATH, each of which records its arguments and exits 127 without running anything, and the run fails at the end, listing the calls, when any was called (`bun --version`, the Workbench's look for a Bun, is allowed). Give a test a stub program instead. A test that needs a real one, such as Forge's own `npm install` against a local registry, takes it explicitly through `realLauncher` or `useRealLauncher` in `packages/plugin/test/launchers.ts`. The OpenCode runtime tests need a real Bun (`BUN_PATH`, `~/.bun/bin` or PATH) and are skipped without one.
+
+**Unit tests leave nothing in the temporary folder.** [`scripts/test-tmpdir.mjs`](../../scripts/test-tmpdir.mjs), also a global setup of every Vitest config, points `TMPDIR` (and `TEMP` and `TMP` on Windows) at a folder of the run's own and removes it when the run ends, so a folder a test makes with `mkdtempSync(join(tmpdir(), …))` goes even when the test or its worker ends before its own cleanup. Still remove what a test makes; the run's folder is the safety net.
+
 ## End-to-end test
 
 ```sh
@@ -40,6 +44,33 @@ pnpm e2e hook       # checks whose name contains "hook"
 ```
 
 It boots the `dsh` on `PATH` in a sandbox (its own `DSH_HOME` and `HOME`; your real setup is not touched), installs the packed plugin, and drives headless sessions with a scripted model and in-repo fixtures: no model key and no third-party downloads. It checks skills, commands, agents, hooks, MCP, a `~/.claude` setup, a Codex plugin, instruction files and session import. CI ([`e2e.yml`](../../.github/workflows/e2e.yml)) runs it on DSH 0.2.2-rc.5 and 0.2.2-rc.3. See [`packages/testkit`](../../packages/testkit/README.md) for the options and how to debug a failure.
+
+## Real plugin corpus check
+
+```sh
+pnpm build
+node scripts/corpus-check.mjs                     # static checks on every plugin
+node scripts/corpus-check.mjs --sandbox           # and start the allowlisted plugins' MCP servers
+node scripts/corpus-check.mjs --external none --source chrome-devtools   # quick: one source, no other repositories
+```
+
+Fixtures written by us never exercise real-world layouts. This reads the plugins of Forge's default marketplaces (`DEFAULT_MARKETPLACES`) and the repositories in [`scripts/corpus-check/sources.json`](../../scripts/corpus-check/sources.json), fetched with Forge's own fetcher, as each dialect whose manifest they ship, and checks invariants that catch whole classes of bugs. The logic is in [`checks.ts`](../../scripts/corpus-check/checks.ts), unit-tested in the testkit; a dialect's variables come from the build's own runtime table (`plugin-environment.ts`).
+
+| Id | What it catches | Bug class it came from |
+| --- | --- | --- |
+| `duplicate-server` | Two MCP parts of one plugin with one declared name, or launching the same command/URL | A Claude plugin's `mcp.json` and `.mcp.json` both mounted, with hash-suffixed names |
+| `foreign-file` | A part read from a file the dialect does not read (Claude Code's documented set) | `mcp.json` read for a Claude plugin; flat `.md` files read as skills; a root marketplace entry's unlisted skills |
+| `unknown-variable` | `${VAR}` another harness provides, an undeclared `user_config` key, or one Forge leaves as written; environment variables as info | `${PLUGIN_DATA}` in a Claude `.mcp.json` |
+| `scan-runtime-agree` | Hook events/handler types the scan and the hooks parser read differently; an MCP part the plan mounts and the config builder refuses; two parts on one server name | Codex inline hooks parsed differently by the scanner and the runtime |
+| `lossless-json` | A scan or plan that is not lossless JSON, as model tools return it | Results with `undefined` breaking model tools |
+| `data-dir-ready` | (`--sandbox`) The data directory missing when a server that references it starts; also starts the server and counts its tools | `npx --prefix ${CLAUDE_PLUGIN_DATA}` failing with ENOENT |
+| `zero-components` | A plugin read as nothing (fails), or whose content digest hashed no file (info) | A repository with only a root `SKILL.md` read as empty (Humanizer-zh) |
+| `root-skill` | A root `SKILL.md` no skill part reads | Same |
+| `dropped-link` | A link inside a fetched plugin that Forge's copy leaves out (Claude Code rejects only links leading outside) | `skills/<name>/SKILL.md` linked to the root `SKILL.md`, so the plugin read as nothing (browser-harness) |
+| `host-tool-mention` | (info) Skills telling the model to call tools that are neither DSH's nor the plugin's | Codex skills calling `create_spaces_artifact` |
+| `scan-error` | Any exception while staging, scanning or planning | — |
+
+A new bug class found in real use gets an invariant here and a row in this table. `--sandbox` starts only the MCP servers of the plugins on the allowlist in `sources.json`, with a temporary HOME, DSH_HOME and data root, a timeout and the process group killed afterwards. `--packages <dir>` checks another build; `--compare <dir>` also reads every plugin with that build and lists each plugin whose parts changed, grouped by cause, to review a scanner change; `--pins <pins.json>` rescans the commits a run recorded. Everything is cached under a temporary directory (`--cache`); the report is `corpus-report.json` and `corpus-report.md` under `<cache>/report` (`--out`). It exits non-zero only with `--strict`, and never for information. CI ([`corpus.yml`](../../.github/workflows/corpus.yml)) runs the static checks weekly and on demand, never on pull requests, and uploads the report.
 
 ## Trying it in your own DSH
 

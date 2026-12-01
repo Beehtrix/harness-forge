@@ -350,6 +350,27 @@ export function describeSpec(spec: RemoteSpec): string {
   }
 }
 
+/**
+ * What to paste to open a source again ({@link parseRemoteInput} reads it back to the same spec, pinned to `at` when
+ * given), or undefined for one no input names (a git subdirectory outside GitHub, an archive).
+ */
+export function inputOfSpec(spec: RemoteSpec, at?: string): string | undefined {
+  switch (spec.kind) {
+    case 'git': {
+      const ref = at ?? spec.sha ?? spec.ref
+      if (spec.github !== undefined) {
+        const base = `https://github.com/${spec.github.owner}/${spec.github.repo}`
+        return spec.subpath !== undefined ? `${base}/tree/${ref ?? 'HEAD'}/${spec.subpath}` : `${base}${ref !== undefined ? `#${ref}` : ''}`
+      }
+      return spec.subpath !== undefined ? undefined : `${spec.url}${ref !== undefined ? `#${ref}` : ''}`
+    }
+    case 'npm': return `npm:${spec.package}${at !== undefined ? `@${at}` : spec.version !== undefined ? `@${spec.version}` : ''}`
+    case 'json': return spec.url
+    case 'local': return spec.path
+    case 'archive': return undefined
+  }
+}
+
 /** The web page of a source, when it has one: what the confirmation links to. */
 export function pageOfSpec(spec: RemoteSpec): string | undefined {
   if (spec.kind === 'git' && spec.github !== undefined) {

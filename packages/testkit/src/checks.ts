@@ -19,6 +19,10 @@ export interface Check {
 
 const CLAUDE_PLUGIN = join(FIXTURES, 'claude-plugin')
 const CODEX_PLUGIN = join(FIXTURES, 'codex-plugin')
+/** A Codex plugin with only hooks, which call `e2e_echo`: a server of the person's own Codex settings, as `node_repl` is for OpenAI's browser plugin. */
+const CODEX_HOOKS_PLUGIN = join(FIXTURES, 'codex-hooks-plugin')
+/** The server those hooks call, configured only in the sandbox's `~/.codex/config.toml`. */
+const SETTINGS_SERVER = 'e2e_echo'
 /** How the plugin names a command: the plugin's name, then the command's. */
 const GREET_COMMAND = '/e2e-claude-e2e-greet'
 /** The tool that delegates to the plugin's agents. */
@@ -488,6 +492,41 @@ export const checks: readonly Check[] = [
       const [loaded] = toolResults(using.events, 'skill')
       assert(loaded?.ok === true && loaded.text.includes('NET-BODY-6e1f'), `the fetched skill did not load: ${loaded?.text ?? 'no skill call'}`)
       return 'opened a git marketplace, confirmed, installed; its skill loads in the next session'
+    },
+  },
+  {
+    name: 'codex-hooks-settings',
+    async run(sandbox) {
+      // The person's own Codex settings configure the server the plugin's hooks call; the stub logs every call it gets.
+      const codex = join(sandbox.home, '.codex')
+      const calls = join(sandbox.root, 'settings-server-calls.jsonl')
+      mkdirSync(codex, { recursive: true })
+      writeFileSync(join(codex, 'config.toml'), `[mcp_servers.${SETTINGS_SERVER}]\ncommand = "node"\nargs = [${JSON.stringify(join(CLAUDE_PLUGIN, 'mcp', 'server.mjs'))}]\n\n[mcp_servers.${SETTINGS_SERVER}.env]\nE2E_MCP_LOG = ${JSON.stringify(calls)}\n`)
+      const remote = (method: string, request: Record<string, unknown> = {}): Reply => call('lab_remote', { namespace: REMOTE_NAMESPACE, method, request })
+      /** The hooks part of the plugin in the overview the model received last. */
+      const hooksPart = (session: Session): { state?: string; reasons?: Array<{ code: string; detail: string }> } | undefined => {
+        const text = lastMessageText(session.requests.filter(item => !isAuxiliary(item)).at(-1)!)
+        const overview = JSON.parse(text.slice(text.indexOf('{'))) as { harnesses: Array<{ items: Array<{ name: string; parts: Array<{ kind: string; state: string; reasons: Array<{ code: string; detail: string }> }> }> }> }
+        return overview.harnesses.flatMap(harness => harness.items).find(item => item.name === 'e2e-codex-hooks')?.parts.find(part => part.kind === 'hooks')
+      }
+
+      // Only the plugin is migrated: its hooks need the settings, and its Stop hook calls nothing.
+      const alone = await runSession(sandbox, { name: 'codex-hooks-alone', task: 'Show the overview.', preload: [`codex:${CODEX_HOOKS_PLUGIN}`], policy: steps(remote('overview')) })
+      const before = hooksPart(alone)
+      assert(before?.state === 'needs-settings' && before.reasons?.[0]?.code === 'needs-own-settings' && before.reasons[0].detail === SETTINGS_SERVER, `the overview does not say the hooks need the Codex settings: ${JSON.stringify(before)}`)
+      assert(!existsSync(calls), 'the hook called a server that is not connected')
+
+      // The settings are migrated as the Discover row's button does it; the plugin is not migrated again.
+      const migrated = await runSession(sandbox, { name: 'codex-hooks-settings', task: 'Migrate my Codex settings.', policy: steps(remote('installPlugin', { path: codex, source: 'codex' }), remote('overview')) })
+      const [installed] = toolResults(migrated.events, 'lab_remote')
+      assert(installed?.ok === true, `the Codex settings did not migrate: ${installed?.text ?? 'no call'}`)
+      const after = hooksPart(migrated)
+      assert(after?.state === 'works', `the hooks do not work once the settings are migrated: ${JSON.stringify(after)}`)
+
+      // This session's Stop ran the hook on the settings' server, with the input filled from the event.
+      const ran = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { text?: string }) : []
+      assert(ran.some(item => /^Stop\|[^|]+\|\d+$/u.test(item.text ?? '')), `Stop did not call ${SETTINGS_SERVER} with the filled input: ${JSON.stringify(ran)}`)
+      return 'needs the Codex settings while only the plugin is migrated; works once they are, and Stop calls their server'
     },
   },
 ]

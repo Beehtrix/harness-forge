@@ -58,6 +58,7 @@ export interface SourceFingerprint {
   readonly root: string
   readonly manifestPath: string
   readonly manifestDigest: string
+  /** The hash of the plugin's files; empty (`NO_CONTENT_DIGEST`) when it has none. */
   readonly contentDigest: string
   readonly digest: string
   readonly version?: string
@@ -88,7 +89,8 @@ export interface Receipt {
   readonly planId: string
   readonly pluginId: string
   readonly root: string
-  readonly status: 'applied' | 'partial' | 'failed' | 'undone'
+  /** `undone` by undo; `removed` when its plugin was removed, whatever it was before. */
+  readonly status: 'applied' | 'partial' | 'failed' | 'undone' | 'removed'
   readonly startedAt: string
   readonly finishedAt?: string
   readonly actions: readonly ReceiptAction[]
@@ -117,6 +119,8 @@ export type HarnessErrorCode =
   | 'entry-not-found'
   | 'unsupported-source'
   | 'license-unknown'
+  | 'no-parts'
+  | 'source-is-marketplace'
   | 'internal'
 
 /** Serializable error facts for receipts and routes. */
@@ -144,6 +148,32 @@ export class HarnessError extends Error {
       message: this.message,
       ...(this.suggestion !== undefined ? { suggestion: this.suggestion } : {}),
     }
+  }
+}
+
+/**
+ * Why a folder read as a plugin is not one: nothing in it is a part. Discovery leaves it out with this reason, and
+ * Get plugins and an install refuse it, so a folder of nothing is never listed or installed as a plugin.
+ */
+export function noPartsMessage(source: string): string {
+  return `No plugin parts found at ${source}. Expected a plugin manifest, a skills folder or a SKILL.md.`
+}
+
+/** A plugin that has no parts, refused; `at` is the source the person gave (a URL, a folder), for the message in their language. */
+export class NoPartsError extends HarnessError {
+  constructor(readonly at: string) {
+    super('no-parts', noPartsMessage(at), { suggestion: 'Check that the source is a plugin, a skills folder or a folder with a SKILL.md.' })
+  }
+}
+
+/**
+ * A source that is a marketplace, not a plugin, refused as a plugin: Claude Code reading a marketplace root as a plugin
+ * "doesn't read `marketplace.json`, so a plugin under `plugins/` doesn't load". `open` is what opens it as a
+ * marketplace, when an input names it.
+ */
+export class SourceIsMarketplaceError extends HarnessError {
+  constructor(readonly at: string, readonly open?: string) {
+    super('source-is-marketplace', `${at} is a marketplace, not a plugin.`, { suggestion: 'Open it as a marketplace and choose one of its plugins.' })
   }
 }
 

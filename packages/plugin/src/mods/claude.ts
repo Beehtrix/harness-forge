@@ -8,6 +8,7 @@ import type { CodeComponent, ForeignPlugin } from '@kirkchinese/harness-forge-co
 import { bundleModule, scanBundleRefusal, scanBundleUses, type Bundler } from './loader.js'
 import type { PluginTier } from './chain.js'
 import type { ModsService } from './service.js'
+import { ownValue, setOwn, userConfigOptions, valueMap, type UserConfigValue } from '../shared/user-config.js'
 
 /** The mods Claude Code builds in, by name: they sit where it seats them. */
 const BUILT_IN_MODS = new Set(['diff', 'privacy', 'agents-md', 'telemetry'])
@@ -26,13 +27,15 @@ export function modTier(plugin: ForeignPlugin): PluginTier {
   return 'user'
 }
 
-/** The defaults the manifest's `userConfig` declares, as `register(on, options)` receives them. */
-function optionsOf(plugin: ForeignPlugin): Record<string, unknown> {
-  const config = plugin.manifest['userConfig']
-  const options: Record<string, unknown> = {}
-  if (typeof config !== 'object' || config === null) return options
-  for (const [key, field] of Object.entries(config as Record<string, unknown>)) {
-    if (typeof field === 'object' && field !== null && (field as { default?: unknown }).default !== undefined) options[key] = (field as { default: unknown }).default
+/**
+ * The `userConfig` values as `register(on, options)` receives them, in their own types: each declared option's saved
+ * value, else the default the manifest declares.
+ */
+function optionsOf(plugin: ForeignPlugin, saved: Readonly<Record<string, UserConfigValue>>): Record<string, unknown> {
+  const options = valueMap<unknown>()
+  for (const option of userConfigOptions(plugin.manifest)) {
+    const value = ownValue(saved, option.key) ?? option.default
+    if (value !== undefined) setOwn(options, option.key, value)
   }
   return options
 }
@@ -48,7 +51,7 @@ export interface ClaudeModMount {
  * Bundle a mod's hooks module and add it to every session.
  * @param bundler - the bundler, which may still have to be installed (see `bundler.ts`).
  */
-export async function mountClaudeMod(mods: ModsService, component: CodeComponent, plugin: ForeignPlugin, bundler: () => Promise<Bundler>): Promise<ClaudeModMount> {
+export async function mountClaudeMod(mods: ModsService, component: CodeComponent, plugin: ForeignPlugin, bundler: () => Promise<Bundler>, saved: Readonly<Record<string, UserConfigValue>> = {}): Promise<ClaudeModMount> {
   if (component.entryPath === undefined) throw new Error(`code component "${component.name}" has no entry path`)
   const tools = await bundler()
   const bundle = await bundleModule(component.entryPath, tools)
@@ -61,7 +64,7 @@ export async function mountClaudeMod(mods: ModsService, component: CodeComponent
     tier,
     root: plugin.root,
     bundle,
-    options: optionsOf(plugin),
+    options: optionsOf(plugin, saved),
     uses: scanBundleUses(bundle),
     provenance: `${plugin.name}@${tier === 'user' ? 'harness-forge' : 'builtin'}`,
     ...(version !== undefined ? { version } : {}),

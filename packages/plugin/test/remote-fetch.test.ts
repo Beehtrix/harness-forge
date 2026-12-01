@@ -133,7 +133,9 @@ describe('the git fetcher', { timeout: 60_000 }, () => {
     const first = await fetcher.checkout(spec)
     expect(first.sha).toBe(source.sha())
     expect(existsSync(join(first.dir, 'skills/one/SKILL.md'))).toBe(true)
-    expect(existsSync(join(first.dir, '.git'))).toBe(false)
+    // No repository is left: `.git` holds only the table of the checkout's links.
+    expect(existsSync(join(first.dir, '.git', 'HEAD'))).toBe(false)
+    expect(readdirSync(join(first.dir, '.git'))).toEqual(['harness-forge-links.json'])
     expect((await fetcher.checkout(spec, undefined, first.sha)).dir).toBe(first.dir)
 
     writeFileSync(join(source.dir, 'skills/one/SKILL.md'), SKILL.replace('ONE-BODY', 'TWO-BODY'))
@@ -470,7 +472,7 @@ describe('archives', () => {
     await expect(extractTarGz(tar, join(tempRoot(), 'small'), { strip: 1, limits: { maxBytes: 1024, maxEntries: 1 } })).rejects.toThrow(/larger than/u)
   })
 
-  it('copies a plugin without .git and without following any link', () => {
+  it('copies a plugin without .git and without following a link that leads outside it', () => {
     const checkout = tempRoot()
     mkdirSync(join(checkout, 'plugin/.git'), { recursive: true })
     writeFileSync(join(checkout, 'plugin/a.txt'), 'a')
@@ -478,9 +480,9 @@ describe('archives', () => {
     link('../shared.txt', join(checkout, 'plugin/inside'))
     link('/etc/hostname', join(checkout, 'plugin/outside'))
     const dest = join(tempRoot(), 'copy')
-    expect(copyTree(join(checkout, 'plugin'), dest, checkout).sort()).toEqual(['inside', 'outside'])
+    expect(copyTree(join(checkout, 'plugin'), dest, checkout).map(item => `${item.path} ${item.reason}`).sort()).toEqual(['inside outside', 'outside outside'])
     expect(readFileSync(join(dest, 'a.txt'), 'utf8')).toBe('a')
-    // No link is followed, inside the checkout or out of it.
+    // A link out of the plugin is not followed, inside the checkout or out of it.
     expect(existsSync(join(dest, 'inside'))).toBe(false)
     expect(existsSync(join(dest, 'outside'))).toBe(false)
     expect(existsSync(join(dest, '.git'))).toBe(false)

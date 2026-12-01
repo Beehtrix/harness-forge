@@ -14,7 +14,8 @@ import { dshService, onDsh, presetOfSession } from '../dsh/host.js'
 import type { AgentsApi, Disposer, FrontmatterHooks, MountScope } from '../forge/contract.js'
 import { FORGE_SERVICE, type HarnessForge } from '../forge/service.js'
 import { hookSource, parseHookTable } from '../hooks/config.js'
-import { isOwnAssets, type RemoteMcpHost } from '../mcp/mount.js'
+import { isOwnAssets, mcpVariablesOf, projectRootOf, type RemoteMcpHost } from '../mcp/mount.js'
+import { contentOptions, userConfigOptions } from '../shared/user-config.js'
 import { messageOf } from '../shared/util.js'
 import { mounted, Parts, rowEffect } from '../forge/row.js'
 
@@ -111,13 +112,13 @@ export function startAgents(ctx: Context, forge: HarnessForge): Disposer {
   })
   parts.add('delegation tool', () => () => agents.dispose())
   parts.add('agent mounter', () => forge.registerMounter('agent', {
-    mount: async ({ component, plugin, dataDir, scope }) => {
+    mount: async ({ component, plugin, dataDir, scope, userConfig }) => {
       if (component.kind !== 'agent') throw new HarnessError('component-failed', `action expects an agent: ${component.id}`)
-      const mount = await mountAgentPreset(scope.ctx ?? ctx, component, plugin.name)
+      const mount = await mountAgentPreset(scope.ctx ?? ctx, component, plugin.name, isOwnAssets(plugin) ? { projectDir: projectRootOf(plugin) ?? process.cwd() } : { pluginRoot: plugin.root, dataDir, projectDir: projectRootOf(plugin) ?? process.cwd(), ...contentOptions(userConfigOptions(plugin.manifest), userConfig ?? forge.userConfigValues(plugin)) })
       const withdraw = toolOf(scope).add(mount.presetId, isOwnAssets(plugin) ? component.name : `${plugin.name}:${component.name}`)
       presets.set(mount.presetId, component.id)
       const hooks = component.frontmatter['hooks']
-      const source = hooks === undefined ? undefined : hookSource(component.id, plugin, dataDir, parseHookTable(hooks), 'agent')
+      const source = hooks === undefined ? undefined : hookSource(component.id, plugin, dataDir, parseHookTable(hooks), 'agent', forge.userConfigValues(plugin))
       if (source !== undefined) agentHooks.set(mount.presetId, source)
       // `model`, `effort`, `skills`, `mcpServers`, `maxTurns`, `memory`, `isolation`, `initialPrompt`.
       const withdrawProfile = profiles.register({
@@ -125,7 +126,7 @@ export function startAgents(ctx: Context, forge: HarnessForge): Disposer {
         name: component.name,
         pluginId: plugin.id,
         frontmatter: component.frontmatter,
-        vars: { pluginRoot: plugin.root, dataDir, env: forge.settings.env() },
+        vars: mcpVariablesOf(plugin, dataDir, forge.settings.env()),
       })
       return {
         outcome: mounted(component, 'L1b', mount.presetId),

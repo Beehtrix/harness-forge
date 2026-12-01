@@ -129,16 +129,13 @@ describe('scanPlugin', () => {
     expect(plugin.components.some(component => component.kind === 'command')).toBe(true)
   })
 
-  it('accepts a declared SKILL.md file path', () => {
+  it('accepts a listed folder that holds SKILL.md directly', () => {
     const root = tempRoot()
-    write(join(root, 'plugin.json'), JSON.stringify({
-      $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
-      name: 'file-skill',
-      skills: ['./custom/one/SKILL.md'],
-    }))
+    // https://code.claude.com/docs/en/plugins/manifest-reference: skills are "directories of <name>/SKILL.md folders or one folder holding SKILL.md directly".
+    write(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'file-skill', skills: ['./custom/one'] }))
     write(join(root, 'custom', 'one', 'SKILL.md'), '---\nname: one\ndescription: One\n---\n\nOne.\n')
-    const { plugin } = scanPlugin(root, { source: 'agent-plugins' })
-    expect(plugin.components.filter(component => component.kind === 'skill')).toHaveLength(1)
+    const { plugin } = scanPlugin(root, { source: 'claude-code' })
+    expect(plugin.components.filter(component => component.kind === 'skill').map(component => component.name)).toEqual(['one'])
   })
 
   it('recognizes BSD-2 before the generic BSD sentence', () => {
@@ -162,17 +159,16 @@ describe('scanPlugin', () => {
     expect(plugin.id).toMatch(/^agent-plugins:n-[a-f0-9]{8}$/u)
   })
 
-  it('deduplicates the same MCP server declared twice', () => {
+  it('reads the same MCP server declared twice as one', () => {
     const root = tempRoot()
-    write(join(root, 'plugin.json'), JSON.stringify({
-      $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+    write(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({
       name: 'mcp-dedupe',
       mcpServers: { demo: { type: 'stdio', command: 'node', args: ['server.mjs'] } },
     }))
     write(join(root, '.mcp.json'), JSON.stringify({
       mcpServers: { demo: { type: 'stdio', command: 'node', args: ['server.mjs'] } },
     }))
-    const { plugin } = scanPlugin(root, { source: 'agent-plugins' })
+    const { plugin } = scanPlugin(root, { source: 'claude-code' })
     expect(plugin.components.filter(component => component.kind === 'mcp')).toHaveLength(1)
   })
 

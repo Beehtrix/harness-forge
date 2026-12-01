@@ -21,11 +21,12 @@ import type {
 
 /**
  * Parts of a harness's own configuration DSH runs as they are: Codex's
- * global instructions (added to the main system prompt) and its `notify`
- * program (run after each completed turn).
+ * global instructions (added to the main system prompt), its `notify`
+ * program (run after each completed turn), and a Claude Code plugin's
+ * `userConfig` options (asked for, stored and substituted).
  */
 function mappedOther(component: Extract<ForeignComponent, { kind: 'other' }>): boolean {
-  return component.originalKind === 'codex-notify' || (component.originalKind === 'codex-instructions' && component.path !== undefined)
+  return component.originalKind === 'codex-notify' || component.originalKind === 'user-config' || (component.originalKind === 'codex-instructions' && component.path !== undefined)
 }
 
 /** Context cost heuristic used until a real schema/token probe runs. */
@@ -51,7 +52,7 @@ export function estimateContextCost(plugin: ForeignPlugin): ContextCost {
 export function collectGaps(plugin: ForeignPlugin): Gap[] {
   const gaps: Gap[] = []
   for (const component of plugin.components) {
-    if (component.kind === 'mcp' && component.notStarted?.reason === 'unsupported') {
+    if (component.kind === 'mcp' && component.notStarted?.reason === 'unsupported' && component.notStarted.code !== 'unknown-transport') {
       gaps.push({
         id: `${component.id}:unsupported`,
         componentId: component.id,
@@ -62,7 +63,7 @@ export function collectGaps(plugin: ForeignPlugin): Gap[] {
         suggestedAction: 'skip',
       })
     }
-    if (component.kind === 'mcp' && component.transport === 'unknown' && component.notStarted === undefined) {
+    if (component.kind === 'mcp' && component.transport === 'unknown' && (component.notStarted === undefined || component.notStarted.code === 'unknown-transport')) {
       gaps.push({
         id: `${component.id}:transport`,
         componentId: component.id,

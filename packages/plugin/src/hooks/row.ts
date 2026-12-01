@@ -7,8 +7,9 @@
  * @module @kirkchinese/harness-forge/hooks
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { HarnessError } from '@kirkchinese/harness-forge-core'
+import { HarnessError, hookServerNeeds } from '@kirkchinese/harness-forge-core'
 import { mountCodexInstructions, mountCodexNotify } from './codex-user.js'
+import { ownSettingsFile, scanOwnSettings } from '../forge/hook-dependency.js'
 import { onDsh } from '../dsh/host.js'
 import type { Disposer, HooksApi, ToolVerdict } from '../forge/contract.js'
 import { FORGE_SERVICE, type HarnessForge } from '../forge/service.js'
@@ -78,11 +79,17 @@ export function startHooks(ctx: Context, forge: HarnessForge): Disposer {
     return next()
   }) as never, { owner: 'hooks' }))
   parts.add('hooks mounter', () => forge.registerMounter('hooks', {
-    mount: async ({ component, plugin, dataDir, scope }) => {
+    mount: async ({ component, plugin, dataDir, scope, userConfig }) => {
       if (component.kind !== 'hooks') throw new HarnessError('component-failed', `action expects hooks: ${component.id}`)
       const table = component.configPath.length > 0 ? readHookTable(component.configPath) : parseHookTable(component.inline ?? {})
       const origin = component.metadata?.['origin'] === 'settings' ? 'settings' : 'plugin'
-      const dispose = broker.add({ ...hookSource(component.id, plugin, dataDir, table, origin), ...(scope.sessionId !== undefined ? { sessionId: scope.sessionId } : {}) })
+      const settingsServers = new Map(hookServerNeeds(plugin, component, (component.mcpServers ?? []).length > 0 ? scanOwnSettings(plugin.source) : undefined)
+        .flatMap(need => need.provider === 'settings' ? [[need.server, ownSettingsFile(plugin.source)] as const] : []))
+      const dispose = broker.add({
+        ...hookSource(component.id, plugin, dataDir, table, origin, userConfig ?? forge.userConfigValues(plugin)),
+        ...(scope.sessionId !== undefined ? { sessionId: scope.sessionId } : {}),
+        ...(settingsServers.size > 0 ? { settingsServers } : {}),
+      })
       return { outcome: mounted(component, 'L1b', [...table.keys()].join(',')), disposer: async () => { dispose() } }
     },
   }))

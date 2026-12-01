@@ -11,9 +11,9 @@
  * input has arrived. When no such file can be made, the input goes through a pipe.
  * @module @kirkchinese/harness-forge
  */
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, unlinkSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, rmSync, unlinkSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { messageOf } from '../shared/util.js'
@@ -60,22 +60,50 @@ export function treeKillCommand(pid: number, platform: NodeJS.Platform = process
   return platform === 'win32' ? { file: 'taskkill', args: ['/T', '/F', '/PID', String(pid)] } : undefined
 }
 
+/** How {@link killProcessTree} runs: the platform, where a failure is told, and how `taskkill` is started (a stub in tests). */
+export interface TreeKillOptions {
+  readonly platform?: NodeJS.Platform
+  readonly report?: (message: string) => void
+  readonly spawner?: (file: string, args: readonly string[], options: SpawnOptions) => ChildProcess
+}
+
+/** A tree kill that failed, as a process warning: nothing that ends a process tree has a logger at hand. */
+function warn(message: string): void {
+  process.emitWarning(message, { code: 'HARNESS_FORGE_TREE_KILL' })
+}
+
 /**
  * End a spawned process and its descendants. On POSIX the process leads its own
  * group (it was spawned `detached`), so the group is killed; on Windows
- * `taskkill /T /F` walks the tree.
+ * `taskkill /T /F` walks the tree, and a non-zero exit of it is reported.
+ *
+ * Known limitation on Windows: `taskkill /T` finds descendants through their
+ * parent's process id, so once the launcher itself has exited (`npx.cmd` →
+ * cmd.exe, which leaves the package's node behind) what it started can no
+ * longer be found and keeps running. A Job Object would hold the whole tree,
+ * but Node gives no access to one without a native module (libuv's own job
+ * only ends children when the Host process ends), so this is reported, not
+ * prevented. See docs/user/compatibility.md.
  */
-export function killProcessTree(child: ReturnType<typeof spawn>, platform: NodeJS.Platform = process.platform): void {
+export function killProcessTree(child: ChildProcess, options: TreeKillOptions = {}): void {
   const pid = child.pid
   if (pid === undefined) {
     child.kill('SIGKILL')
     return
   }
-  const windows = treeKillCommand(pid, platform)
+  const windows = treeKillCommand(pid, options.platform ?? process.platform)
   if (windows !== undefined) {
+    const report = options.report ?? warn
     try {
-      const killer = spawn(windows.file, windows.args, { stdio: 'ignore', windowsHide: true })
-      killer.on('error', () => { child.kill('SIGKILL') })
+      const killer = (options.spawner ?? spawn)(windows.file, windows.args, { stdio: 'ignore', windowsHide: true })
+      killer.on('error', (error) => {
+        report(`taskkill could not end process ${String(pid)} and what it started: ${messageOf(error)}`)
+        child.kill('SIGKILL')
+      })
+      killer.on('exit', (code, signal) => {
+        if (code === 0) return
+        report(`taskkill /T /F /PID ${String(pid)} failed (${signal !== null ? `signal ${signal}` : `exit code ${String(code)}`}): processes it started may still run`)
+      })
       killer.unref()
     } catch {
       child.kill('SIGKILL')
@@ -138,7 +166,13 @@ function stdinFile(input: string, dir: string | undefined, dataRoot: string | un
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       root = dir
     } else {
-      root = fallbackStdinDir ??= mkdtempSync(join(tmpdir(), 'harness-forge-stdin-'))
+      if (fallbackStdinDir === undefined) {
+        const made = mkdtempSync(join(tmpdir(), 'harness-forge-stdin-'))
+        // It holds only this process's stdin files: it goes when the process does, not left in the temp folder.
+        process.once('exit', () => rmSync(made, { recursive: true, force: true }))
+        fallbackStdinDir = made
+      }
+      root = fallbackStdinDir
     }
     if (!privateDirectory(root, dir !== undefined ? dataRoot : undefined)) return undefined
   } catch {

@@ -1,0 +1,24 @@
+{
+  "name": "e2e-codex-hooks",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Hooks only, as OpenAI's bundled browser plugin: they call an MCP server of the person's own Codex settings.",
+  "hooks": {
+    "hooks": {
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "mcp_tool",
+              "server": "e2e_echo",
+              "tool": "echo",
+              "input": {
+                "text": "${hook_event_name}|${session_id}|${turn_id}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

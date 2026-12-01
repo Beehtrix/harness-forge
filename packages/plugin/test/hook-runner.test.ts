@@ -60,6 +60,23 @@ describe('HandlerRunner', () => {
     expect(powershellPlaceholders('Write-Output "${CLAUDE_PROJECT_DIR}" "${CLAUDE_PLUGIN_ROOT}/x.ps1"')).toBe('Write-Output "${env:CLAUDE_PROJECT_DIR}" "${env:CLAUDE_PLUGIN_ROOT}/x.ps1"')
   })
 
+  it('tells a Claude Code plugin\'s hook that this host is not Claude Code, as plugins such as security-guidance check', () => {
+    const places = { pluginRoot: '/plugins/p', dataDir: '/data/p', projectDir: '/work/proj', cwd: '/work/proj', options: {} }
+    const env = runner.environment(places, 'bash')
+    // security-guidance's hooks/_base.py: portable output when the host "passes PLUGIN_ROOT and does not identify itself as Claude Code".
+    expect([env['PLUGIN_ROOT'], env['PLUGIN_DATA']]).toEqual(['/plugins/p', '/data/p'])
+    expect(env['CLAUDECODE']).toBeUndefined()
+    expect(env['CLAUDE_CODE_ENTRYPOINT']).toBeUndefined()
+  })
+
+  it('gives every form of command forward-slash paths, as Git Bash needs and PowerShell reads', () => {
+    const places = { pluginRoot: 'C:\\plugins\\p', dataDir: 'C:\\data\\p', projectDir: 'C:\\work\\proj', cwd: 'C:\\work\\proj', options: {} }
+    for (const kind of ['bash', 'powershell', 'exec'] as const) {
+      const env = runner.environment(places, kind)
+      expect([env['CLAUDE_PLUGIN_ROOT'], env['CLAUDE_PLUGIN_DATA'], env['CLAUDE_PROJECT_DIR']]).toEqual(['C:/plugins/p', 'C:/data/p', 'C:/work/proj'])
+    }
+  })
+
   // Running it for real needs a PowerShell, which a machine may not have (the CI runners all do).
   it.skipIf(spawnSync(findPowerShell(), ['-NoProfile', '-Command', 'exit 0']).status !== 0)('rewrites placeholders to ${env:NAME} for PowerShell', async () => {
     const root = tempRoot()

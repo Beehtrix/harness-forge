@@ -1,0 +1,36 @@
+{
+  "$comment": "What scripts/corpus-check.mjs scans besides Forge's default marketplaces (DEFAULT_MARKETPLACES in packages/core/src/remote.ts, read at run time). repos: repositories read as marketplaces when they have one and as one plugin at their root otherwise (multi-harness repositories, and ones that once read as nothing). fixtures: the repository's own test plugins. allowlist: the only plugins whose MCP servers the sandbox may start (the four the owner chose to install, plus the fixtures); nothing else is ever started. dshTools: DSH's own tool names (DSH 0.2.2-rc); otherHarnessTools: Claude Code and Codex tool names DSH does not have under that name. Both are for host-tool-mention.",
+  "repos": [
+    "blazickjp/arxiv-mcp-server",
+    "ChromeDevTools/chrome-devtools-mcp",
+    "jgraph/drawio-mcp",
+    "openai/plugins",
+    "op7418/Humanizer-zh"
+  ],
+  "fixtures": [
+    "packages/testkit/fixtures",
+    "packages/core/test/fixtures"
+  ],
+  "allowlist": [
+    { "repo": "blazickjp/arxiv-mcp-server" },
+    { "repo": "ChromeDevTools/chrome-devtools-mcp" },
+    { "repo": "jgraph/drawio-mcp" },
+    { "repo": "openai/plugins", "entry": "zotero" },
+    { "fixtures": true }
+  ],
+  "dshTools": [
+    "Bash", "Read", "Write", "Edit", "Glob", "Grep", "Skill",
+    "web_fetch", "web_search", "todo_write", "progress_update", "present", "view_image", "read_image",
+    "ask_user_question", "subagent", "subagent_fork", "send_message", "wait_agent", "list_agents", "list_subagent_models",
+    "job_output", "job_kill", "job_list", "working_directory", "create_worktree", "workflow", "consult_advisor",
+    "create_goal", "get_goal", "update_goal", "schedule_create", "schedule_edit", "schedule_list", "schedule_view",
+    "capability_search", "capability_describe", "capability_call", "cache_warmup_result", "dispatch_ledger",
+    "plugin_manager", "exit_plan_mode"
+  ],
+  "otherHarnessTools": [
+    "Task", "Agent", "TodoWrite", "TodoRead", "WebFetch", "WebSearch", "NotebookEdit", "NotebookRead", "MultiEdit",
+    "AskUserQuestion", "ExitPlanMode", "BashOutput", "KillShell", "SlashCommand", "LS",
+    "apply_patch", "update_plan", "shell", "local_shell", "exec_command", "write_stdin", "view_image", "web_search_preview",
+    "create_spaces_artifact", "image_gen", "image_generation", "container_exec", "spawn_agent"
+  ]
+}

@@ -17,6 +17,7 @@ import { load } from 'js-yaml'
 import { kebabCase, toolList, type AgentComponent } from '@kirkchinese/harness-forge-core'
 import { dshToolsFor } from '../hooks/vocabulary.js'
 import { dshService } from '../dsh/host.js'
+import { ensureDataFor, expandField, partContract, type PartPlaces } from '../shared/plugin-environment.js'
 
 /** One mounted agent preset. */
 export interface AgentMount {
@@ -170,11 +171,15 @@ export function narrowRows(rows: readonly PresetRow[], allow: ReadonlySet<string
  * Register one agent as a preset built on the host's default preset.
  * @throws when the host composes no preset registry (headless and SDK profiles).
  */
-export async function mountAgentPreset(ctx: Context, component: AgentComponent, pluginName: string): Promise<AgentMount> {
+export async function mountAgentPreset(ctx: Context, component: AgentComponent, pluginName: string, places: PartPlaces = {}): Promise<AgentMount> {
   const registry = dshService(ctx, 'agentPresets') as AgentPresetRegistry | undefined
   if (registry === undefined) throw new Error('this DSH profile composes no agent presets; agents run in the Web and Desktop profiles')
   if (component.body.trim().length === 0) throw new Error(`agent "${component.name}" has an empty prompt`)
   const base = await baseRows(registry)
+  // Claude Code resolves `${...}` anywhere in an agent's Markdown body (`plugin-environment.ts`, `content`).
+  const content = partContract('claude-code', 'content')
+  ensureDataFor(content, places, [component.body])
+  const prompt = expandField(component.body.trim(), content, places, {}, 'forward')
   const tools = agentTools(component)
   // `memory` enables Read, Write and Edit for the memory files; `permissionMode: plan` is read-only.
   const memory = ['user', 'project', 'local'].includes(String(component.frontmatter['memory']))
@@ -187,7 +192,7 @@ export async function mountAgentPreset(ctx: Context, component: AgentComponent, 
   const rows = narrowRows(base, allow, deny).filter(row => !(component.frontmatter['omitClaudeMd'] === true && row.name === INSTRUCTIONS))
   const filter = { ...(listed !== undefined ? { allow: listed } : {}), ...(denied.length > 0 ? { deny: denied } : {}) }
   const plugins: PresetRow[] = [
-    ...rows.map(row => row.name === PERSONA ? { ...row, config: { ...(row.config as object | undefined), prefix: component.body.trim() } } : row),
+    ...rows.map(row => row.name === PERSONA ? { ...row, config: { ...(row.config as object | undefined), prefix: prompt } } : row),
     ...(Object.keys(filter).length > 0 ? [{ id: 'harness-forge-tool-filter', name: TOOL_FILTER, config: filter }] : []),
   ]
   const presetId = agentPresetId(pluginName, component.name)

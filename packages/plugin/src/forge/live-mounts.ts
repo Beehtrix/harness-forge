@@ -56,6 +56,11 @@ export class LiveMounts {
     this.mounts.set(actionId, mount)
   }
 
+  /** The components with a live registration. */
+  componentIds(): Set<string> {
+    return new Set([...this.mounts.values()].map(mount => mount.componentId))
+  }
+
   get size(): number {
     return this.mounts.size
   }

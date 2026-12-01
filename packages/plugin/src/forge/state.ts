@@ -19,12 +19,16 @@ export interface InstalledComponentRecord {
   readonly kind: 'skill' | 'command' | 'mcp' | 'hooks' | 'agent' | 'code' | 'ui' | 'settings' | 'other'
   readonly name: string
   readonly path?: string
+  /** A remote MCP server's URL as declared, before its variables expand; absent in older ledgers. */
+  readonly url?: string
 }
 
 /** One runtime mount outcome recorded for diagnostics. */
 export interface MountRecord {
   readonly kind: 'mcp' | 'hooks' | 'agent' | 'code'
   readonly name: string
+  /** The part it mounts, for Retry; absent in a ledger written before 0.6. */
+  readonly componentId?: string
   /** A hooks part's events. */
   readonly events?: readonly string[]
   readonly status: 'mounted' | 'failed'
@@ -65,6 +69,16 @@ export interface HarnessUpdateRecord {
   readonly at: string
 }
 
+/**
+ * The last time a fresh read of a plugin's folder no longer produced parts the record had: a newer Harness Forge
+ * reads its layout as its harness does (one MCP server where an older one counted two), or the source dropped them.
+ * `dropped` are those component ids; what the person switched off is kept for the parts that remain.
+ */
+export interface RederivedRecord {
+  readonly at: string
+  readonly dropped: readonly string[]
+}
+
 /** One installed foreign plugin. */
 export interface InstalledPluginRecord {
   readonly id: string
@@ -95,6 +109,8 @@ export interface InstalledPluginRecord {
   /** Set while its harness no longer runs it: nothing of it is mounted. */
   readonly detached?: DetachedRecord
   readonly harnessUpdate?: HarnessUpdateRecord
+  /** What the last fresh read dropped from the record (see {@link RederivedRecord}). */
+  readonly rederived?: RederivedRecord
   /** When the person kept it as their own copy: it follows no harness any more, and is never matched to one again. */
   readonly keptAt?: string
 }
@@ -310,6 +326,7 @@ function readRecord(raw: unknown, installedAt: string): { record: InstalledPlugi
   if ('harnessInstall' in copy && !isHarnessInstall(copy['harnessInstall'])) drop('harnessInstall')
   if ('detached' in copy && !(isPlainRecord(copy['detached']) && (DETACHED_REASONS as readonly unknown[]).includes(copy['detached']['reason']) && typeof copy['detached']['at'] === 'string')) drop('detached')
   if ('harnessUpdate' in copy && !(isPlainRecord(copy['harnessUpdate']) && typeof copy['harnessUpdate']['at'] === 'string')) drop('harnessUpdate')
+  if ('rederived' in copy && !(isPlainRecord(copy['rederived']) && typeof copy['rederived']['at'] === 'string' && Array.isArray(copy['rederived']['dropped']) && copy['rederived']['dropped'].every(item => typeof item === 'string'))) drop('rederived')
   for (const key of ['fingerprint', 'compat']) if (key in copy && !isPlainRecord(copy[key])) drop(key)
   for (const key of ['mounts', 'outcomes']) {
     if (!(key in copy)) continue

@@ -89,7 +89,8 @@ export async function mountInCatalog(ctx: object, catalog: CatalogServers, compo
   const problem = overview?.servers?.find(server => server.name === serverName)?.problem
   if (typeof problem === 'string' && problem.length > 0) {
     await dispose()
-    throw new Error(`MCP server "${component.name}" failed in the capability catalog: ${problem}`)
+    // The catalog keeps only the failure's text; it goes along as such, for the start probe to read (see `serverRanAndEnded`).
+    throw Object.assign(new Error(`MCP server "${component.name}" failed in the capability catalog: ${problem}`), { catalogProblem: problem })
   }
   return dispose
 }

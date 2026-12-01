@@ -17,6 +17,7 @@ import { dirname, join, resolve } from 'node:path'
 import { scanPlugin } from '../../manifest.js'
 import { childId, shortHash } from '../../naming.js'
 import { fingerprintPlugin } from '../../fingerprint.js'
+import { hookTableSummary, readHookEventTable } from '../../hook-table.js'
 import { isDirectory, isFile, isPlainObject, LEADS_TO_SHARE, leadsToShare, readJsonObject, readJsonRecord, stringArrayField, stringField } from '../../paths.js'
 import type { ForeignComponent, ForeignPlugin, HookComponent, McpComponent, PermissionRules, SettingsComponent } from '../../types.js'
 
@@ -378,23 +379,16 @@ export function claudeSettingsComponent(pluginId: string, files: readonly string
 export function settingsHooksComponent(pluginId: string, path: string, settings: Record<string, unknown>, name = 'settings'): HookComponent | undefined {
   const hooks = settings['hooks']
   if (!isPlainObject(hooks)) return undefined
-  const events = Object.keys(hooks).filter(event => Array.isArray(hooks[event]))
-  if (events.length === 0) return undefined
-  const handlerTypes = new Set<string>()
-  for (const event of events) {
-    for (const group of hooks[event] as unknown[]) {
-      if (!isPlainObject(group) || !Array.isArray(group['hooks'])) continue
-      for (const handler of group['hooks']) if (isPlainObject(handler) && typeof handler['type'] === 'string') handlerTypes.add(handler['type'])
-    }
-  }
+  // A settings file's `hooks` is the bare event map.
+  const summary = hookTableSummary(readHookEventTable({ hooks }))
+  if (summary.events.length === 0) return undefined
   return {
     id: childId(pluginId, 'hooks', name),
     kind: 'hooks',
     name,
     configPath: '',
     inline: { hooks },
-    events: events.sort(),
-    handlerTypes: [...handlerTypes].sort(),
+    ...summary,
     modules: [],
     description: `hooks from ${path}`,
     metadata: { origin: 'settings', file: path },

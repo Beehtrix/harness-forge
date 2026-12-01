@@ -46,6 +46,8 @@ export interface SkillRootOrigin {
   /** The suffix that tells this plugin from another of the same name; a skill name both ship takes it, so one plugin has one suffix. */
   readonly pluginVariant?: string
   readonly dataDir?: string
+  /** The plugin's `userConfig` as a skill's text sees it (`contentOptions`): no sensitive value. */
+  readonly options?: RenderContext['options']
   /** A project's skills are listed only to sessions whose directory is inside the project. */
   readonly projectRoot?: string
   /** Whose skills these are, for what `@file` may attach; a configured root (no plugin) is the person's own. */
@@ -237,6 +239,7 @@ export class ForeignSkillProvider implements SkillProvider {
       scope,
       ...(origin.pluginRoot !== undefined ? { pluginRoot: origin.pluginRoot } : {}),
       ...(origin.dataDir !== undefined ? { dataDir: origin.dataDir } : {}),
+      ...(origin.options !== undefined ? { options: origin.options } : {}),
       ...(typeof data['shell'] === 'string' ? { shellKind: data['shell'] } : {}),
       ...(trust !== undefined && !trust.trusted ? { refuseShell: untrustedShell(trust.workspace) } : {}),
     }

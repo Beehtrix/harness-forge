@@ -6,10 +6,11 @@
  * @module @kirkchinese/harness-forge/client
  */
 import { useEffect, useState } from 'react'
-import { call } from './typert.js'
+import { call, CallError } from './typert.js'
 import { codeNotice, type CodePart } from './code-notice.js'
 import { usePath, useText } from './paths.js'
 import { Chevron, fill, harnessName, itemName, kindLabel, messageOf, Notice, Reasons, StateLabel, VerdictBar, type Harness, type Item, type Key, type Part, type TFn } from './shared.js'
+import { ConfigureForm } from './configure.js'
 
 interface MarketEntry {
   readonly name: string
@@ -36,6 +37,18 @@ interface SourceView {
   readonly warnings: readonly string[]
 }
 
+/** Why Get plugins refused a source, in the person's language when the server said it with a code. */
+export function remoteErrorText(t: TFn, cause: unknown): string {
+  if (cause instanceof CallError && cause.code === 'harness-forge/no-parts' && typeof cause.details?.['source'] === 'string') return fill(t('noPartsFound'), { source: cause.details['source'] })
+  if (cause instanceof CallError && cause.code === 'harness-forge/source-is-marketplace' && typeof cause.details?.['source'] === 'string') return fill(t('sourceIsMarketplace'), { source: cause.details['source'] })
+  return messageOf(cause)
+}
+
+/** What opens a refused source as a marketplace, when the server said it is one and how to open it. */
+export function marketplaceToOpen(cause: unknown): string | undefined {
+  return cause instanceof CallError && cause.code === 'harness-forge/source-is-marketplace' && typeof cause.details?.['open'] === 'string' ? cause.details['open'] : undefined
+}
+
 interface Confirmation {
   readonly token: string
   readonly name: string
@@ -46,7 +59,7 @@ interface Confirmation {
   readonly revision: string
   readonly registry?: string
   readonly dependencies?: number
-  readonly parts: ReadonlyArray<{ readonly kind: string; readonly name: string; readonly gap?: string; readonly reasons?: Part['reasons']; readonly change?: 'new' | 'changed' }>
+  readonly parts: ReadonlyArray<{ readonly kind: string; readonly name: string; readonly gap?: string; readonly reasons?: Part['reasons']; readonly notes?: Part['notes']; readonly change?: 'new' | 'changed' }>
   /** The parts that would run code, and whether each runs in DSH once installed. */
   readonly codeParts: readonly CodePart[]
   /** It has a gap an adapter could fill. */
@@ -102,10 +115,14 @@ function holdNote(item: Item, t: TFn): string | undefined {
   return undefined
 }
 
-/** One plugin or the person's settings, with its parts behind an expander. */
-function ItemRow({ item, t, busy, onMigrate }: { item: Item; t: TFn; busy: boolean; onMigrate: (item: Item) => void }): JSX.Element {
+/**
+ * One plugin or the person's settings, with its parts behind an expander. `settings` is the person's own settings of
+ * the same harness: when the plugin's hooks need them and they are not migrated yet, the row offers to migrate them.
+ */
+function ItemRow({ item, t, busy, onMigrate, settings }: { item: Item; t: TFn; busy: boolean; onMigrate: (item: Item) => void; settings?: Item }): JSX.Element {
   const [open, setOpen] = useState(false)
   const shown = usePath()
+  const needsSettings = settings !== undefined && !settings.installed && item.parts.some(part => part.state === 'needs-settings')
   return (
     <li className="hf-item" data-open={open}>
       <div className="hf-item-head">
@@ -122,6 +139,7 @@ function ItemRow({ item, t, busy, onMigrate }: { item: Item; t: TFn; busy: boole
             {holdNote(item, t) !== undefined ? <span className="hf-reason">{holdNote(item, t)}</span> : null}
           </span>
         </button>
+        {needsSettings ? <button className="hf-btn" disabled={busy} onClick={() => { onMigrate(settings) }}>{fill(t('migrateOwnSettings'), { harness: harnessName(item.source) })}</button> : null}
         <VerdictBar item={item} t={t} />
         <span style={{ width: 76, flex: 'none', display: 'flex', justifyContent: 'flex-end' }}>
           {item.installed ? null : <button className="hf-btn" disabled={busy} title={holdNote(item, t)} onClick={() => { onMigrate(item) }}>{t('migrate')}</button>}
@@ -177,6 +195,7 @@ export function ConfirmInstall({ t, plan, busy, onConfirm, onCancel }: { t: TFn;
               <span className="hf-part-name">{part.name}</span>
               {part.change !== undefined ? <span className="hf-tag">{t(part.change === 'new' ? 'partNew' : 'partChanged')}</span> : null}
               {part.reasons !== undefined ? <Reasons part={{ reasons: part.reasons }} t={t} /> : part.gap !== undefined ? <div className="hf-reason">{shownText(part.gap)}</div> : null}
+              {part.notes !== undefined ? <Reasons part={{ reasons: [], notes: part.notes }} t={t} /> : null}
             </div>
           ))}
           {plan.update !== undefined && plan.update.removed.length > 0 ? <div className="hf-muted" style={{ marginTop: 4 }}>{fill(t('confirmRemoved'), { names: plan.update.removed.join(', ') })}</div> : null}
@@ -206,7 +225,10 @@ function GetPlugins({ t, onInstalled }: { t: TFn; onInstalled: () => void }): JS
   const [plan, setPlan] = useState<Confirmation | undefined>(undefined)
   const [updates, setUpdates] = useState<ReadonlyMap<string, UpdateStatus>>(new Map())
   const [busy, setBusy] = useState<string | undefined>(undefined)
+  const [configuring, setConfiguring] = useState<{ readonly id: string; readonly name: string } | undefined>(undefined)
   const [error, setError] = useState<string | undefined>(undefined)
+  /** A refused source that is a marketplace, offered to open as one beside the error. */
+  const [errorOpen, setErrorOpen] = useState<string | undefined>(undefined)
   const [notice, setNotice] = useState<string | undefined>(undefined)
 
   const refresh = async (): Promise<void> => {
@@ -221,11 +243,13 @@ function GetPlugins({ t, onInstalled }: { t: TFn; onInstalled: () => void }): JS
   const run = async (key: string, work: () => Promise<void>): Promise<void> => {
     setBusy(key)
     setError(undefined)
+    setErrorOpen(undefined)
     setNotice(undefined)
     try {
       await work()
     } catch (cause: unknown) {
-      setError(messageOf(cause))
+      setError(remoteErrorText(t, cause))
+      setErrorOpen(marketplaceToOpen(cause))
     } finally {
       setBusy(undefined)
     }
@@ -253,8 +277,10 @@ function GetPlugins({ t, onInstalled }: { t: TFn; onInstalled: () => void }): JS
 
   const confirm = (): Promise<void> => run('confirm', async () => {
     if (plan === undefined) return
-    const report = await call<{ plugin?: { name?: string }; pluginId?: string; revision?: string; updated?: boolean }>('remoteInstall', { token: plan.token })
+    const report = await call<{ plugin?: { id?: string; name?: string; userConfig?: number }; pluginId?: string; revision?: string; updated?: boolean }>('remoteInstall', { token: plan.token })
     setPlan(undefined)
+    // A plugin that declares options gets the Configure form right after its install.
+    if (report.updated !== true && report.plugin?.id !== undefined && (report.plugin.userConfig ?? 0) > 0) setConfiguring({ id: report.plugin.id, name: report.plugin.name ?? plan.name })
     if (report.updated === true) {
       setNotice(fill(t('remoteUpdated'), { name: plan.name, revision: report.revision ?? plan.revision }))
       setUpdates(previous => new Map([...previous].filter(([id]) => id !== plan.pluginId)))
@@ -327,8 +353,19 @@ function GetPlugins({ t, onInstalled }: { t: TFn; onInstalled: () => void }): JS
           </div>
         </div>
       ) : null}
-      {error !== undefined ? <Notice kind="error">{error}</Notice> : null}
+      {error !== undefined ? (
+        <Notice kind="error">
+          {shownText(error)}
+          {errorOpen !== undefined ? <> <button className="hf-btn" disabled={busy !== undefined} title={shown(errorOpen)} onClick={() => { void open(errorOpen) }}>{t('sourceIsMarketplaceOpen')}</button></> : null}
+        </Notice>
+      ) : null}
       {notice !== undefined ? <Notice>{notice}</Notice> : null}
+      {configuring !== undefined ? (
+        <>
+          <Notice>{fill(t('configureAfterInstall'), { name: configuring.name })}</Notice>
+          <ConfigureForm pluginId={configuring.id} name={configuring.name} t={t} onClose={() => { setConfiguring(undefined) }} onSaved={(unset) => { setNotice(fill(t(unset.length > 0 ? 'configureStillUnset' : 'configureSaved'), { name: configuring.name, keys: unset.join(', ') })); setConfiguring(undefined); onInstalled() }} />
+        </>
+      ) : null}
       {plan !== undefined ? <ConfirmInstall t={t} plan={plan} busy={busy === 'confirm'} onConfirm={() => { void confirm() }} onCancel={cancel} /> : null}
       {view === undefined ? null : (
         <div style={{ marginTop: 16 }}>
@@ -519,7 +556,7 @@ export function DiscoverScreen({ t, harnesses, reload }: { t: TFn; harnesses: re
               : <span className="hf-muted">{t('allMigrated')}</span>}
           </div>
           <ul className="hf-list">
-            {harness.items.map(item => <ItemRow key={item.id} item={item} t={t} busy={busy !== undefined} onMigrate={(value) => { void migrateOne(value) }} />)}
+            {harness.items.map(item => <ItemRow key={item.id} item={item} t={t} busy={busy !== undefined} onMigrate={(value) => { void migrateOne(value) }} settings={harness.items.find(other => other.own)} />)}
           </ul>
         </section>
       ))}

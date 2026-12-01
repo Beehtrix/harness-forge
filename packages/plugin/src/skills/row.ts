@@ -19,6 +19,7 @@ import { hookSource, parseHookTable } from '../hooks/config.js'
 import { appendNotice } from '../hooks/notice.js'
 import { isOwnAssets, projectRootOf, templateScope } from '../mcp/mount.js'
 import { ForeignSkillProvider } from './provider.js'
+import { contentOptions, userConfigOptions } from '../shared/user-config.js'
 import { messageOf } from '../shared/util.js'
 import { mounted, Parts, rowEffect } from '../forge/row.js'
 
@@ -196,14 +197,14 @@ export function startSkills(ctx: Context, forge: HarnessForge, config: Config): 
     return next()
   }) as never, { owner: 'skills' }))
   parts.add('skill mounter', () => forge.registerMounter('skill', {
-    mount: async ({ component, plugin, dataDir }) => {
+    mount: async ({ component, plugin, dataDir, userConfig }) => {
       if (component.kind !== 'skill') throw new HarnessError('component-failed', `action expects a skill: ${component.id}`)
       const projectRoot = projectRootOf(plugin)
-      const releaseSkill = provider.addSkill(component.bodyPath, { pluginRoot: plugin.root, pluginName: plugin.name, ...(plugin.displayName !== undefined ? { pluginVariant: plugin.name.slice(plugin.displayName.length + 1) } : {}), dataDir, scope: templateScope(plugin), ...(projectRoot !== undefined ? { projectRoot } : {}) })
+      const releaseSkill = provider.addSkill(component.bodyPath, { pluginRoot: plugin.root, pluginName: plugin.name, ...(plugin.displayName !== undefined ? { pluginVariant: plugin.name.slice(plugin.displayName.length + 1) } : {}), dataDir, scope: templateScope(plugin), options: contentOptions(userConfigOptions(plugin.manifest), userConfig ?? forge.userConfigValues(plugin)), ...(projectRoot !== undefined ? { projectRoot } : {}) })
       bodies.set(component.bodyPath, component.id)
       const hooks = component.frontmatter.raw['hooks']
       const name = component.frontmatter.name
-      const source = hooks === undefined ? undefined : hookSource(component.id, plugin, dataDir, parseHookTable(hooks), 'skill')
+      const source = hooks === undefined ? undefined : hookSource(component.id, plugin, dataDir, parseHookTable(hooks), 'skill', forge.userConfigValues(plugin))
       if (source !== undefined) skillHooks.set(name, source)
       // `allowed-tools`, `model`, `effort`, `context: fork` take effect when the skill is invoked.
       const withdrawInvocation = invocations.registerSkill({

@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { SYSTEM_DEPS, type Runner } from '../src/forge/remote/fetch.js'
 import { HarnessForge } from '../src/forge/service.js'
+import { useRealLauncher } from './launchers.js'
 
 const work = mkdtempSync(join(tmpdir(), 'harness-forge-npm-'))
 /** Anything a package's script would write. Nothing may ever be written here. */
@@ -65,6 +66,9 @@ for (const [name, manifest] of Object.entries(PACKAGES)) {
 let server: Server
 let registry = ''
 const requests: string[] = []
+// Forge's own npm runs for real against the local registry: on POSIX it is `npm` on PATH, past the launcher stubs
+// (Windows runs npm-cli.js beside Node). Set before the environment below is saved, which each test restores.
+const restoreNpm = process.platform === 'win32' ? undefined : useRealLauncher('npm')
 beforeAll(async () => {
   server = createServer((request, response) => {
     const url = decodeURIComponent(request.url ?? '')
@@ -92,6 +96,7 @@ beforeAll(async () => {
   registry = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}/`
 })
 afterAll(async () => {
+  restoreNpm?.()
   await new Promise<void>((resolve) => { server.close(() => { resolve() }) })
   rmSync(work, { recursive: true, force: true })
 })

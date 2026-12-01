@@ -10,6 +10,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ForeignShell } from '../hooks/shell.js'
 import { appendNotice } from '../hooks/notice.js'
+import { childBaseEnv } from '../shared/child-env.js'
 import type { CoreContext } from './engine.js'
 import { isRecord, jsonCopy, messageOf } from './values.js'
 import { contextPressureOf, dshService, lastTurnOf, type DshService } from '../dsh/host.js'
@@ -71,6 +72,8 @@ export class SessionHost {
   /** Withdrawals of what the session's mods registered. */
   readonly registrations: Array<() => void> = []
   private readonly stores = new Map<string, Record<string, unknown>>()
+  /** What each mod's `$.env.set` changed, by plugin; a name mapped to `undefined` is unset. Lives as long as the session's engine. */
+  private readonly environments = new Map<string, Map<string, string | undefined>>()
 
   constructor(private readonly services: SessionServices, readonly agent: SessionAgent, readonly interactive: boolean) {}
 
@@ -87,6 +90,29 @@ export class SessionHost {
     } catch (error: unknown) {
       return { deny: messageOf(error) }
     }
+  }
+
+  /**
+   * What a mod's `$.env.get` reads: its own overlay (a value it set, or a
+   * name it unset), else the environment of every plugin process
+   * (`childBaseEnv`: no credential-shaped names, no `DSH_*`).
+   */
+  private getEnv(plugin: string, name: string): string | undefined {
+    const overlay = this.environments.get(plugin)
+    return overlay?.has(name) === true ? overlay.get(name) : childBaseEnv()[name]
+  }
+
+  /** `$.env.set` changes the mod's overlay only, never `process.env`; no value unsets the name. */
+  private setEnv(plugin: string, name: string, value: string | undefined): void {
+    const overlay = this.environments.get(plugin) ?? new Map<string, string | undefined>()
+    overlay.set(name, value)
+    this.environments.set(plugin, overlay)
+  }
+
+  /** Drop the overlay of one mod (it was unloaded), or of every mod (the engine ended). */
+  dropEnvironment(plugin?: string): void {
+    if (plugin === undefined) this.environments.clear()
+    else this.environments.delete(plugin)
   }
 
   private async cwd(signal: AbortSignal): Promise<string> {
@@ -176,15 +202,10 @@ export class SessionHost {
         await sleep(Number(e['ms']) || 0, signal)
         return undefined
       // ---- processes, network, environment, settings -------------------------
-      case 'process.run': return this.run(e, signal)
+      case 'process.run': return this.run(plugin, e, signal)
       case 'http.fetch': return this.fetch(e, signal)
-      case 'env.get': return process.env[String(e['name'])]
-      case 'env.set': {
-        const name = String(e['name'])
-        if (typeof e['value'] === 'string') process.env[name] = e['value']
-        else delete process.env[name]
-        return undefined
-      }
+      case 'env.get': return this.getEnv(plugin, String(e['name']))
+      case 'env.set': this.setEnv(plugin, String(e['name']), typeof e['value'] === 'string' ? e['value'] : undefined); return undefined
       case 'settings.read': return this.services.settings(typeof e['source'] === 'string' ? e['source'] : undefined)
       // ---- display -----------------------------------------------------------
       case 'ui.log': this.services.show(e['to'] === 'debug' ? 'debug' : 'transcript', plugin, String(e['text'] ?? '')); return undefined
@@ -346,18 +367,20 @@ export class SessionHost {
     this.stores.set(plugin, value)
   }
 
-  private async run(e: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+  private async run(plugin: string, e: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     const argv = Array.isArray(e['argv']) ? e['argv'].map(String) : []
     if (argv.length === 0) throw new Error('takes an argv of at least the command')
     const init = isRecord(e['init']) ? e['init'] : {}
     const timeoutMs = Math.min(600_000, typeof init['timeoutMs'] === 'number' ? init['timeoutMs'] : 30_000)
     const cwd = typeof init['cwd'] === 'string' ? await this.path(init['cwd'], signal) : await this.cwd(signal)
-    const env = isRecord(init['env']) ? Object.fromEntries(Object.entries(init['env']).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : undefined
+    const explicit = isRecord(init['env']) ? Object.fromEntries(Object.entries(init['env']).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : {}
+    // The shell starts from `childBaseEnv()`; the mod's overlay, then the explicit `init.env`, merge after it.
+    const env = { ...Object.fromEntries(this.environments.get(plugin) ?? []), ...explicit }
     const outcome = await this.services.shell.runExec(argv[0]!, argv.slice(1), {
       cwd,
       timeoutMs,
       signal,
-      ...(env !== undefined ? { env } : {}),
+      env,
       ...(typeof init['stdin'] === 'string' ? { stdin: init['stdin'] } : {}),
     })
     if (outcome.startError !== undefined) throw new Error(`${argv[0]!} did not start: ${outcome.startError}`)

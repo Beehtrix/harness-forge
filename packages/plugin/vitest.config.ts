@@ -4,4 +4,5 @@ import { defineConfig } from 'vitest/config'
 // end-to-end runs and DSH sessions on developer machines, where a test that takes 0.2 s
 // alone has taken over 5 s (Vitest's default). 30 s still catches a hang; a test that
 // needs longer says so itself.
-export default defineConfig({ test: { testTimeout: 30_000 } })
+// Unit tests never start package launchers (scripts/launcher-tripwire.mjs) and leave nothing in the temporary folder (scripts/test-tmpdir.mjs).
+export default defineConfig({ test: { testTimeout: 30_000, globalSetup: ['../../scripts/launcher-tripwire.mjs', '../../scripts/test-tmpdir.mjs'] } })

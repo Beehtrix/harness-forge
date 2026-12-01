@@ -36,6 +36,7 @@ export class RemoteMcp {
   private toolCtx: Context | undefined
   private fiber: { dispose(): Promise<void> } | undefined
   private registrations: Array<() => void> = []
+  private registered: readonly string[] = []
   private authorizationUrl: URL | undefined
   private state: RemoteMcpState = { kind: 'failed', error: 'not connected' }
   private closed = false
@@ -63,6 +64,16 @@ export class RemoteMcp {
     const params = await this.auth.signIn(this.component.url, this.authorizationUrl)
     await this.transport.finishAuth(params)
     return this.connect()
+  }
+
+  /** The server's own names of the tools it registered while connected; undefined otherwise. */
+  get toolNames(): readonly string[] | undefined {
+    return this.state.kind === 'connected' ? this.registered : undefined
+  }
+
+  /** The URL it connects to, which its sign-in is kept under. */
+  get url(): string {
+    return this.component.url
   }
 
   get current(): RemoteMcpState {
@@ -100,7 +111,9 @@ export class RemoteMcp {
       const response = await client.listTools(undefined, { cacheMode: 'refresh' })
       // Tools the server's configuration switches off are never registered.
       const policy = mcpToolPolicy(this.component, this.serverName)
-      const tools = response.tools.filter(tool => policy?.runs(tool.name) ?? true).map(tool => this.register(client, tool))
+      const running = response.tools.filter(tool => policy?.runs(tool.name) ?? true)
+      const tools = running.map(tool => this.register(client, tool))
+      this.registered = running.map(tool => tool.name)
       return this.settle({ kind: 'connected', tools })
     } catch (error: unknown) {
       if (error instanceof UnauthorizedError && this.authorizationUrl !== undefined) {

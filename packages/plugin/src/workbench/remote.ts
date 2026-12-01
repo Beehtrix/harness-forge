@@ -15,15 +15,18 @@
  */
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
-import { assess, dialects, type ForeignPlugin, type SourceId } from '@kirkchinese/harness-forge-core'
+import { assess, dialects, NoPartsError, SourceIsMarketplaceError, type ForeignPlugin, type SourceId } from '@kirkchinese/harness-forge-core'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { HarnessForge, InstallReport } from '../forge/service.js'
 import { Workbench } from './workbench.js'
+import { plainJson } from '../shared/plain-json.js'
 import { waitingParts } from '../forge/projects.js'
 import type { RowApis } from '../forge/contract.js'
 import { forgeVerifyDeps, livePorts, verifyPort } from '../porting/verify-port.js'
 import { stateOf } from '../porting/port-sessions.js'
 import { installChatImport, sessionImportStatus } from '../sessions/chat-import.js'
+import { redactSecrets } from '../shared/secret-values.js'
+import { userConfigOptions } from '../shared/user-config.js'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
@@ -33,6 +36,10 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'harness-forge/session-too-large': { readonly operation: string; readonly limit: number; readonly size?: number }
     /** A stored session may already hold the one being imported; the browser offers to open it or import as new. */
     'harness-forge/session-maybe-imported': { readonly operation: string; readonly existingId: string }
+    /** The source holds no plugin parts; `source` is what the person gave, for the browser to word in their language. */
+    'harness-forge/no-parts': { readonly operation: string; readonly source: string }
+    /** The source is a marketplace, not a plugin; `open` is what opens it as one, when an input names it. */
+    'harness-forge/source-is-marketplace': { readonly operation: string; readonly source: string; readonly open?: string }
   }
 }
 
@@ -75,6 +82,8 @@ function summary(plugin: ForeignPlugin): Record<string, unknown> {
     components: Object.fromEntries(counts),
     warnings: plugin.warnings.map(warning => warning.code),
     compat: assess(plugin),
+    // Options it declares: the Get plugins confirmation offers the Configure form right after the install.
+    userConfig: userConfigOptions(plugin.manifest).length,
   }
 }
 
@@ -91,38 +100,6 @@ function reportOf(report: InstallReport): Record<string, unknown> {
     mcp: report.mcp,
     hooks: report.hooks,
     agents: report.agents,
-  }
-}
-
-/**
- * An answer as plain JSON, the only kind DSH's Remote carrier passes: fields
- * that are `undefined` (or functions) are dropped, an `undefined` list item
- * becomes `null`, `-0` becomes `0`, and anything with `toJSON` is converted as
- * JSON would. A number JSON cannot carry, a bigint or a cycle is refused with
- * where it sits, instead of reaching the browser as something else.
- */
-export function plainJson(value: unknown, at = 'answer', ancestors = new Set<object>()): unknown {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new Error(`${at} is ${String(value)}, which JSON cannot carry`)
-    return value === 0 ? 0 : value
-  }
-  if (typeof value === 'bigint') throw new Error(`${at} is a bigint, which JSON cannot carry`)
-  if (typeof value !== 'object') return undefined
-  if (ancestors.has(value)) throw new Error(`${at} refers to itself, which JSON cannot carry`)
-  const toJSON = (value as { toJSON?: unknown }).toJSON
-  if (typeof toJSON === 'function') return plainJson((toJSON as () => unknown).call(value), at, ancestors)
-  ancestors.add(value)
-  try {
-    if (Array.isArray(value)) return value.map((item: unknown, index) => plainJson(item, `${at}[${String(index)}]`, ancestors) ?? null)
-    const plain: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(value)) {
-      const converted = plainJson(item, `${at}.${key}`, ancestors)
-      if (converted !== undefined) plain[key] = converted
-    }
-    return plain
-  } finally {
-    ancestors.delete(value)
   }
 }
 
@@ -163,10 +140,12 @@ export class HarnessRemoteService extends TypertRemoteService {
         const { limit, bytes } = error as { limit?: number; bytes?: number }
         throw new RemoteError('harness-forge/session-too-large', (error as Error).message, { operation, limit: limit ?? 0, ...(bytes !== undefined ? { size: bytes } : {}) }, { cause: error })
       }
+      if (error instanceof NoPartsError) throw new RemoteError('harness-forge/no-parts', error.message, { operation, source: error.at }, { cause: error })
+      if (error instanceof SourceIsMarketplaceError) throw new RemoteError('harness-forge/source-is-marketplace', error.message, { operation, source: error.at, ...(error.open !== undefined ? { open: error.open } : {}) }, { cause: error })
       if (code === 'session-maybe-imported') {
         throw new RemoteError('harness-forge/session-maybe-imported', (error as Error).message, { operation, existingId: String((error as { existingId?: unknown }).existingId) }, { cause: error })
       }
-      throw new RemoteError('harness-forge/failed', error instanceof Error ? error.message : String(error), { operation }, { cause: error })
+      throw new RemoteError('harness-forge/failed', redactSecrets(error instanceof Error ? error.message : String(error)), { operation }, { cause: error })
     }
   }
 
@@ -238,7 +217,8 @@ export class HarnessRemoteService extends TypertRemoteService {
   }
 
   diagnostics(): Promise<unknown> {
-    return this.guard('diagnostics', () => this.workbench.diagnostics())
+    // How this computer reaches the network (a fake-IP DNS proxy) takes a name lookup: asked here, not in the workbench's own read.
+    return this.guard('diagnostics', async () => ({ ...this.workbench.diagnostics(), network: await this.forge.remote.network() }))
   }
 
   settings(): Promise<unknown> {
@@ -270,11 +250,47 @@ export class HarnessRemoteService extends TypertRemoteService {
     })
   }
 
+  /** Remove a plugin; its data directory goes too unless `keepData` is true, as Claude Code's uninstall does. */
   removePlugin(request: Record<string, unknown>): Promise<unknown> {
     return this.guard('removePlugin', async () => {
       const id = required(request, 'id', 'removePlugin')
-      if (!await this.forge.uninstall(id)) throw new RemoteError('harness-forge/failed', `no installed plugin ${id}`, { operation: 'removePlugin' })
+      if (!await this.forge.uninstall(id, { keepData: request['keepData'] === true })) throw new RemoteError('harness-forge/failed', `no installed plugin ${id}`, { operation: 'removePlugin' })
       return { removed: true }
+    })
+  }
+
+  /** An installed plugin's data directory (`{ path, exists, bytes, partial }`), for the Remove dialog. */
+  pluginData(request: Record<string, unknown>): Promise<unknown> {
+    return this.guard('pluginData', () => this.forge.pluginData(required(request, 'id', 'pluginData')))
+  }
+
+  /**
+   * Mount a part that failed to mount again, without restarting DSH (`{ outcome }`: its outcome after, failed again
+   * with the new reason when it still does not start).
+   */
+  retryPart(request: Record<string, unknown>): Promise<unknown> {
+    return this.guard('retryPart', async () => ({ outcome: await this.forge.retryPart(required(request, 'pluginId', 'retryPart'), required(request, 'componentId', 'retryPart')) ?? null }))
+  }
+
+  /**
+   * An installed plugin's `userConfig` options for the Configure form (`{ options, unset }`): each with whether it
+   * has a value, and the value of a non-sensitive one; a sensitive value never leaves the Host.
+   */
+  pluginConfig(request: Record<string, unknown>): Promise<unknown> {
+    return this.guard('pluginConfig', () => this.forge.pluginConfig(required(request, 'id', 'pluginConfig')))
+  }
+
+  /**
+   * Save an installed plugin's option values (`values`: option key → value, `null` or empty to clear one; options left
+   * out keep theirs) and mount the parts that use them again. Every value is checked against the declaration first;
+   * one refused saves nothing, and the message names the option, never the value.
+   */
+  configurePlugin(request: Record<string, unknown>): Promise<unknown> {
+    return this.guard('configurePlugin', async () => {
+      const id = required(request, 'id', 'configurePlugin')
+      const values = request['values']
+      if (typeof values !== 'object' || values === null || Array.isArray(values)) throw new RemoteError('harness-forge/failed', 'values must be an object of option values', { operation: 'configurePlugin' })
+      return await this.forge.configure(id, values as Record<string, unknown>)
     })
   }
 
@@ -568,6 +584,10 @@ export const REMOTE_METHODS: ReadonlyArray<readonly [string, 'unary' | 'stream',
   ['setPartEnabled', 'unary', true],
   ['removePlugin', 'unary', true],
   ['keepPlugin', 'unary', true],
+  ['pluginData', 'unary', true],
+  ['retryPart', 'unary', true],
+  ['pluginConfig', 'unary', true],
+  ['configurePlugin', 'unary', true],
   ['remoteSources', 'unary', false],
   ['remoteOpen', 'unary', true],
   ['remoteForget', 'unary', true],

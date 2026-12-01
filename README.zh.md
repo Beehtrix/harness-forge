@@ -13,11 +13,32 @@
   <a href="https://github.com/kirkchinese/harness-forge/actions/workflows/ci.yml"><img src="https://github.com/kirkchinese/harness-forge/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/kirkchinese/harness-forge/actions/workflows/e2e.yml"><img src="https://github.com/kirkchinese/harness-forge/actions/workflows/e2e.yml/badge.svg" alt="E2E"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT"></a>
+  <a href="https://awesome-dsh-plugin.com"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome DSH Plugin"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> · 中文</p>
 
 ![DSH 里的 Harness Forge：“发现与迁移”列出这台电脑上找到的 Claude Code 和 Codex 插件，逐个标出可用](packages/plugin/docs/hero.zh.webp)
+
+<table align="center">
+  <tr><td colspan="6" align="center"><sub>从这些工具带来插件</sub></td></tr>
+  <tr>
+    <td colspan="2" align="center"><a href="https://github.com/anthropics/claude-code"><img src="docs/assets/logos/claude-code.svg" width="56" height="56" alt="Claude Code"/><br/><b>Claude Code</b></a></td>
+    <td colspan="2" align="center"><a href="https://github.com/openai/codex"><img src="docs/assets/logos/codex.svg" width="56" height="56" alt="Codex"/><br/><b>Codex</b></a></td>
+    <td colspan="2" align="center"><a href="https://opencode.ai"><img src="docs/assets/logos/opencode.svg" width="56" height="56" alt="OpenCode"/><br/><b>OpenCode</b></a></td>
+  </tr>
+  <tr><td colspan="6" align="center"><sub>在 DSH 中实测可用</sub></td></tr>
+  <tr>
+    <td align="center"><a href="https://github.com/anthropics/claude-plugins-official"><img src="docs/assets/logos/claude-code.svg" width="56" height="56" alt="Claude Code official plugins"/><br/><b>官方插件</b></a><br/><sub>8 个 Claude Code 插件</sub></td>
+    <td align="center"><a href="https://github.com/obra/superpowers"><img src="docs/assets/logos/superpowers.svg" width="56" height="56" alt="Superpowers"/><br/><b>Superpowers</b></a></td>
+    <td align="center"><a href="https://github.com/blazickjp/arxiv-mcp-server"><img src="docs/assets/logos/arxiv.svg" width="56" height="56" alt="arXiv MCP Server"/><br/><b>arXiv MCP</b></a></td>
+    <td align="center"><a href="https://github.com/ChromeDevTools/chrome-devtools-mcp"><img src="docs/assets/logos/chrome-devtools.svg" width="56" height="56" alt="Chrome DevTools MCP"/><br/><b>Chrome DevTools</b></a></td>
+    <td align="center"><a href="https://github.com/jgraph/drawio-mcp"><img src="docs/assets/logos/drawio.svg" width="56" height="56" alt="draw.io MCP"/><br/><b>draw.io</b></a></td>
+    <td align="center"><a href="https://github.com/openai/plugins/tree/main/plugins/zotero"><img src="docs/assets/logos/zotero.svg" width="56" height="56" alt="Zotero"/><br/><b>Zotero</b></a></td>
+  </tr>
+</table>
+
+<p align="center"><sub>2026-12-01 用 Harness Forge 0.6 候选版实测，每个部分都可用。<a href="docs/user/tested-plugins.zh.md">测了什么、版本和部分可用的插件</a> · 图标与名称归各自所有者，展示不代表背书。</sub></p>
 
 ## 为什么
 
@@ -81,10 +102,10 @@ dsh plugin --profile web add @kirkchinese/harness-forge
 - **输出风格** 加到系统提示里，不能去掉 DSH 自己的编码指令；
 - **DSH 不触发的 hook 事件** 不会运行；`PreCompact`、`PostCompact`、`Notification`、`StopFailure` 的 hook 在事后运行，不能拦截；
 - `command`、`http`、`mcp_tool`、`prompt`、`agent` 以外的 **hook 处理器类型** 不执行；
-- **未映射的插件部分**：LSP 服务、`bin/` 下的可执行文件、安装时的 `userConfig` 选项只列出，不运行；
+- **未映射的插件部分**：LSP 服务、`bin/` 下的可执行文件只列出，不运行。插件的 `userConfig` 选项在**配置**里填写，会填进它的 MCP 服务和 exec 形式 hook 里的 `${user_config.KEY}`，但技能、命令、智能体的正文里暂不替换；
 - **代码插件** 通过兼容层调用宿主 API，超出已支持部分的调用会失败；
 - **Codex 应用连接器** 由 OpenAI 托管，只能在那边登录使用，本地无法替代；
-- 无法判断传输方式的 MCP 服务会跳过。
+- 既没有命令也没有 URL 的 MCP 服务，以及用 `${user_config.KEY}` 引用插件未声明选项的 MCP 服务，标为无法使用，不启动。`plugin.json` 里的 `statusLine` 只提示、不迁移：Claude Code 不从那里读取它。
 
 详见 [兼容性](docs/user/compatibility.zh.md)。
 
@@ -127,9 +148,31 @@ Harness Forge 是一个 npm 包，包含多个插件行（row）。每一行都�
 
 迁移来的 hook、MCP 服务和插件代码以你的权限运行，与在原工具里相同。只迁移你信任的插件。从网络安装插件之前，Harness Forge 会显示它的来源、确切的提交和包含的部分，并提醒哪些部分会运行代码。Windows 上 hook 在 Git Bash 中运行（与 Claude Code 相同），其他系统用 bash。
 
+## 远期愿景
+
+为任何一个 agent 工具写的插件，都应该能原样在 DSH 里使用，作者不必改动任何东西。为此有四个目标：
+
+1. **一次编写，在 DSH 里直接用。** Claude Code、Codex、OpenCode 的插件和通用格式无需改动就能在 DSH 运行。*现状：这四类都已支持；DSH 没有对应功能的部分会列出原因。*
+2. **兼容性可以验证。** 每个工具的插件约定都写成数据，并注明出自哪份文档；每周用它读一遍 Harness Forge 所列插件市场里的全部插件，结果作为兼容性报告公开发布。*现状：检查每周读取约 2,700 个插件，报告目前是 CI 的产物文件。*
+3. **缺口大家一起补。** **用 AI 补上** 为 DSH 缺少的功能（比如状态栏）写出的适配器可以分享、复用，逐步形成人人可装的适配器库。*现状：适配器在本地编写和安装，下一步是分享。*
+4. **支持更多工具。** Gemini CLI、Cursor、GitHub Copilot 和 Kimi Code 的插件，真实插件里已经带着它们的清单。*现状：尚未开始，很适合作为参与的起点。*
+
+欢迎参与其中任何一项：见 [参与开发](#参与开发)，以及标为 [help wanted](https://github.com/kirkchinese/harness-forge/labels/help%20wanted) 的 issue。
+
+## 参与开发
+
+欢迎参与，很多事不需要写多少代码。最容易入手的几件：
+
+- **报告在 DSH 里不能用的插件**，附上 Harness Forge 对它的显示和 **更多 › 诊断** 里的文字；
+- **把插件或仓库加进语料**（[`sources.json`](scripts/corpus-check/sources.json)），让 Forge 的真实代码每周读它一次；
+- **为缺口写适配器**，做成独立的 DSH 插件，见 [移植](docs/user/porting.zh.md)；
+- **跟上 DSH 的新版本。**
+
+从 [参与开发指南](CONTRIBUTING.zh.md) 开始。安全漏洞请按 [SECURITY](SECURITY.md) 私密报告。感谢 [HollowMan6](https://github.com/HollowMan6) 带来 DSH 0.2.x 支持（[#3](https://github.com/kirkchinese/harness-forge/pull/3)）。
+
 ## 文档
 
-[快速开始](docs/user/quickstart.zh.md) · [兼容性](docs/user/compatibility.zh.md) · [移植](docs/user/porting.zh.md) · [架构](docs/architecture/overview.zh.md) · [开发](docs/contributing/development.zh.md) · [更新日志](CHANGELOG.md)
+[快速开始](docs/user/quickstart.zh.md) · [兼容性](docs/user/compatibility.zh.md) · [移植](docs/user/porting.zh.md) · [架构](docs/architecture/overview.zh.md) · [开发](docs/contributing/development.zh.md) · [参与开发](CONTRIBUTING.zh.md) · [更新日志](CHANGELOG.md)
 
 ## 开发
 
@@ -147,7 +190,7 @@ pnpm e2e         # PATH 上的真实 DSH、脚本化模型、仓库内的测试�
 | [`packages/plugin`](packages/plugin)（`@kirkchinese/harness-forge`） | DSH 插件及其各行 |
 | [`packages/testkit`](packages/testkit) | 私有的端到端冒烟测试 |
 
-见 [开发](docs/contributing/development.zh.md)。欢迎提 issue 和 PR；报告某个插件不能用时，请写明插件和你期望的效果。
+见 [开发](docs/contributing/development.zh.md)；怎样提交改动见 [CONTRIBUTING](CONTRIBUTING.zh.md)。
 
 ## 许可证
 

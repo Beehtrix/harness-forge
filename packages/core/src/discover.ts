@@ -8,6 +8,7 @@ import { readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { isDirectory, leadsToShare } from './paths.js'
+import { noPartsMessage } from './contracts.js'
 import { countComponents, type ComponentCounts, type ForeignPlugin, type SourceId } from './types.js'
 import { detectDialect, dialects, FALLBACK_SOURCE, isPluginRoot } from './dialects/registry.js'
 import type { Dialect } from './dialects/types.js'
@@ -75,6 +76,7 @@ export interface DiscoverOptions {
 }
 
 const DEFAULT_EXCLUDED = new Set(['node_modules', '.git', 'dist', 'lib', 'out', '.cache'])
+
 
 /** Where the registered dialects' harnesses install plugins, plus the common-format folders. */
 export function defaultDiscoveryRoots(home = homedir()): string[] {
@@ -147,7 +149,7 @@ export function discoverPlugins(roots: readonly string[], options: DiscoverOptio
       }
       continue
     }
-    if (isDirectory(root)) walk(root, 0, maxDepth, excluded, seen, plugins)
+    if (isDirectory(root)) walk(root, 0, maxDepth, excluded, seen, plugins, warnings)
   }
   plugins.sort((a, b) => ORIGIN_ORDER[a.origin] - ORIGIN_ORDER[b.origin] || a.name.localeCompare(b.name, 'en') || a.root.localeCompare(b.root, 'en'))
   return { plugins, marketplaces, roots: roots.map(root => resolve(root)), missingRoots: missing, warnings }
@@ -176,6 +178,7 @@ function walk(
   excluded: ReadonlySet<string>,
   seen: Set<string>,
   out: DiscoveredPlugin[],
+  warnings: DiscoveryWarning[],
 ): void {
   if (depth > maxDepth) return
   const key = resolve(directory)
@@ -184,7 +187,10 @@ function walk(
   // A listed folder may itself be a common-format plugin (a skills folder); the folders below it may not.
   const plugin = pluginAt(directory, depth === 0)
   if (plugin !== undefined) {
-    out.push(plugin)
+    // A listed folder with no part is not a plugin: left out, saying why. A plugin its harness installed is listed
+    // even so (above), since a part can come from the person's settings, as a status line does.
+    if (empty(plugin)) warnings.push({ source: plugin.source, message: noPartsMessage(plugin.root) })
+    else out.push(plugin)
     return
   }
   let entries
@@ -197,8 +203,13 @@ function walk(
   }
   for (const entry of entries) {
     if (!entry.isDirectory() || excluded.has(entry.name)) continue
-    walk(join(directory, entry.name), depth + 1, maxDepth, excluded, seen, out)
+    walk(join(directory, entry.name), depth + 1, maxDepth, excluded, seen, out, warnings)
   }
+}
+
+/** A plugin root that holds no part at all. */
+function empty(plugin: DiscoveredPlugin): boolean {
+  return Object.values(plugin.components).every(count => count === 0)
 }
 
 /** A plugin the harness installed, read as that harness's: Codex keeps a plugin with a Claude manifest too, say. */

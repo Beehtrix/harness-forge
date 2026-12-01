@@ -24,6 +24,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import {
   assess,
+  combineEntry,
+  entryManifestOf,
+  readJsonObject,
+  recordEntry,
   DEFAULT_MARKETPLACES,
   describeSpec,
   detectSource,
@@ -32,6 +36,11 @@ import {
   isPlainObject,
   kebabCase,
   marketplaceProblem,
+  NoPartsError,
+  SourceIsMarketplaceError,
+  inputOfSpec,
+  isMarketplaceOnly,
+  toPosix,
   npmPage,
   pageOfSpec,
   parseMarketplace,
@@ -46,8 +55,9 @@ import {
   type RemoteSpec,
 } from '@kirkchinese/harness-forge-core'
 import { messageOf } from '../../shared/util.js'
-import { partOf } from '../../workbench/overview.js'
-import { copyTree, treeDigest } from './archive.js'
+import { dependencyNotes, dependencyOf, partOf, type PartReason } from '../../workbench/overview.js'
+import type { HookDependency, OwnSettings } from '../hook-dependency.js'
+import { copyTree, LEFT_OUT_WORDS, treeDigest, type LeftOut, type LinkTable } from './archive.js'
 import { adaptable, codePartsOf, type CodePart } from './code-parts.js'
 import { dependenciesOf, RemoteFetcher, type FetchContext, type FetchDeps, type FetchLimits, type NpmDependencies } from './fetch.js'
 
@@ -136,7 +146,9 @@ export interface ConfirmedPart {
   /** Why it does not work in DSH, when it does not. */
   readonly gap?: string
   /** The same reasons the overview gives, as codes the browser words in the person's language. */
-  readonly reasons?: ReadonlyArray<{ readonly code: string; readonly detail: string }>
+  readonly reasons?: readonly PartReason[]
+  /** What does not change whether it works: tools a skill mentions that DSH may not have. */
+  readonly notes?: readonly PartReason[]
   /** For an update: whether the part is new or its files changed. */
   readonly change?: 'new' | 'changed'
 }
@@ -209,6 +221,8 @@ interface Candidate {
   readonly npm?: { readonly name: string; readonly dependencies: NpmDependencies }
   /** What was left out of the copy (links). */
   readonly warnings?: readonly string[]
+  /** What opens the source in Get plugins, to offer it as a marketplace when it is one. */
+  readonly open?: string
 }
 
 /** The installed copy a confirmation (or an update check) replaces, as it was when it was made. */
@@ -228,16 +242,14 @@ export interface RemoteHost {
   /** Move an installed plugin to a new root. */
   reroot(pluginId: string, root: string, source: string): Promise<unknown>
   installed(pluginId: string): boolean
+  /** The person's own settings of a harness, which the hooks of its plugins may call MCP servers from. */
+  ownSettings(source: string): OwnSettings
 }
 
 /** Pending confirmations and update checks are dropped after this long (and their files with them). */
 const PENDING_MS = 30 * 60_000
 /** The revision of a copy of a folder on this computer, which has no history to name one. */
 const LOCAL_REVISION = 'local'
-/** Entry fields that are the marketplace's, not the plugin manifest's. */
-const ENTRY_ONLY = new Set(['source', 'strict', 'category', 'tags', 'policy', 'relevance', 'metadata', 'headers', 'headersHelper', 'defaultEnabled', 'engines'])
-/** Component fields an entry adds to a `plugin.json` (Claude Code's strict mode). */
-const COMPONENT_FIELDS = ['commands', 'agents', 'skills', 'hooks', 'outputStyles', 'themes'] as const
 
 function short(revision: string): string {
   return /^[0-9a-f]{40}$/u.test(revision) ? revision.slice(0, 12) : revision
@@ -319,9 +331,10 @@ function pastedOf(origin: RemoteOrigin): string {
 }
 
 /** A warning naming the links a copy left out, when it left any. */
-function linkWarnings(skipped: readonly string[]): { warnings?: readonly string[] } {
+function linkWarnings(skipped: readonly LeftOut[]): { warnings?: readonly string[] } {
   if (skipped.length === 0) return {}
-  return { warnings: [`Links are not installed; left out: ${skipped.slice(0, 5).join(', ')}${skipped.length > 5 ? ` and ${String(skipped.length - 5)} more` : ''}`] }
+  const named = skipped.slice(0, 5).map(item => `${item.path} (${LEFT_OUT_WORDS[item.reason]})`)
+  return { warnings: [`Links and special files left out: ${named.join(', ')}${skipped.length > 5 ? ` and ${String(skipped.length - 5)} more` : ''}`] }
 }
 
 /** The installed-plugins service. */
@@ -379,6 +392,11 @@ export class RemotePlugins {
       installs: this.installs().map(install => (install.origin.kind === 'marketplace' && install.revision === LOCAL_REVISION ? { ...install, localMarketplace: install.origin.marketplaceName } : install)),
       git: await this.fetcher.hasGit(),
     }
+  }
+
+  /** Whether a folder is a copy this store made, under `plugins/`. */
+  holds(root: string): boolean {
+    return isInside(resolve(this.root, 'plugins'), resolve(root))
   }
 
   /** Installs whose plugin is still in the ledger. */
@@ -479,7 +497,7 @@ export class RemotePlugins {
   }
 
   /** Read a source (at `sha`, for a git source being updated): a marketplace index with the commit it was read at, or what a single plugin is. */
-  private async load(spec: RemoteSpec, context: FetchContext, sha?: string): Promise<{ index?: MarketplaceIndex; revision?: string; checkout?: string; name?: string; harness?: string; page?: string; registry?: string }> {
+  private async load(spec: RemoteSpec, context: FetchContext, sha?: string): Promise<{ index?: MarketplaceIndex; revision?: string; checkout?: string; links?: LinkTable; name?: string; harness?: string; page?: string; registry?: string }> {
     switch (spec.kind) {
       case 'local': {
         const path = homePath(spec.path)
@@ -498,10 +516,10 @@ export class RemotePlugins {
       case 'archive':
         return { name: basename(new URL(spec.url).pathname).replace(/\.zip$/iu, ''), harness: 'claude-code' }
       case 'git': {
-        const { dir, sha: at } = await this.fetcher.checkout(spec, context, sha)
-        const base = RemoteFetcher.inside(dir, spec.subpath)
+        const { dir, sha: at, links } = await this.fetcher.checkout(spec, context, sha)
+        const base = RemoteFetcher.inside(dir, spec.subpath, links)
         const index = marketplaceIn(base)
-        if (index !== undefined) return { index, revision: at, checkout: base }
+        if (index !== undefined) return { index, revision: at, checkout: base, links }
         const harness = detectSource(base)
         return { name: spec.subpath !== undefined ? basename(spec.subpath) : spec.github?.repo ?? basename(spec.url).replace(/\.git$/u, ''), harness, revision: at, checkout: base }
       }
@@ -515,6 +533,11 @@ export class RemotePlugins {
    * say what it contains; nothing of it runs or is installed until
    * {@link install} gets the returned token.
    */
+  /** How this computer reaches the network, for Diagnostics (see {@link RemoteFetcher.network}). */
+  network(): Promise<{ readonly proxy: boolean; readonly fakeIpDns: boolean }> {
+    return this.fetcher.network()
+  }
+
   prepare(input: string, entry?: string): Promise<Confirmation> {
     return this.exclusive(async () => {
       this.collect()
@@ -551,6 +574,9 @@ export class RemotePlugins {
           before = new Map()
         }
       }
+      // Nothing in it is a part (a README, a repository of something else): refused before anything is shown or staged.
+      // A source that is itself a marketplace is one to open, not a plugin with nothing in it.
+      if (plugin.components.length === 0) throw isMarketplaceOnly(candidate.root, 0) ? new SourceIsMarketplaceError(candidate.source, candidate.open) : new NoPartsError(candidate.source)
       const after = before !== undefined ? partDigests(plugin) : undefined
       const token = randomBytes(16).toString('hex')
       const base = checked ?? (replacing === undefined ? undefined : baseOf(replacing))
@@ -559,6 +585,20 @@ export class RemotePlugins {
       const gaps = new Map<string, string>()
       const allGaps = assess(plugin).gaps
       for (const gap of allGaps) if (gap.componentId !== undefined && !gaps.has(gap.componentId)) gaps.set(gap.componentId, gap.summary)
+      // Hooks that call MCP servers the plugin does not bring, and skills that declare them or call a host's own tools,
+      // work only with what provides them, as the overview says.
+      const settings = this.host.ownSettings(plugin.source)
+      const dependencies = new Map<string, HookDependency>()
+      for (const component of plugin.components) {
+        const dependency = dependencyOf(plugin, component, settings)
+        if (dependency === undefined) continue
+        dependencies.set(component.id, dependency)
+        const lacking = [
+          ...[...dependency.missing, ...dependency.needsSettings].map(server => `${component.kind === 'skill' ? 'needs' : 'calls'} the MCP server ${server}, which ${dependency.missing.includes(server) ? 'neither the plugin nor your settings provide' : `is in your own settings (${dependency.file})`}`),
+          ...(dependency.hostOnly ?? []).map(({ tool, harness }) => `needs ${tool} from ${harness}, which DSH does not have`),
+        ]
+        if (lacking.length > 0) gaps.set(component.id, lacking.join('; '))
+      }
       const changeOf = (key: string): 'new' | 'changed' | undefined => {
         if (before === undefined || after === undefined) return undefined
         const was = before.get(key)
@@ -576,8 +616,9 @@ export class RemotePlugins {
         ...(dependencyCount !== undefined ? { dependencies: dependencyCount } : {}),
         parts: plugin.components.map((component) => {
           const change = changeOf(partKey(component))
-          const reasons = gaps.has(component.id) ? partOf(component, allGaps, undefined, undefined).reasons : []
-          return { kind: component.kind, name: component.name, ...(gaps.has(component.id) ? { gap: gaps.get(component.id)! } : {}), ...(reasons.length > 0 ? { reasons } : {}), ...(change !== undefined ? { change } : {}) }
+          const reasons = gaps.has(component.id) ? partOf(component, allGaps, undefined, undefined, false, dependencies.get(component.id)).reasons : []
+          const notes = dependencyNotes(dependencies.get(component.id))
+          return { kind: component.kind, name: component.name, ...(gaps.has(component.id) ? { gap: gaps.get(component.id)! } : {}), ...(reasons.length > 0 ? { reasons } : {}), ...(notes.length > 0 ? { notes } : {}), ...(change !== undefined ? { change } : {}) }
         }),
         codeParts: codePartsOf(plugin, allGaps),
         adaptable: adaptable(allGaps),
@@ -829,7 +870,7 @@ export class RemotePlugins {
     }
     const marketSpec = parseRemoteInput(origin.marketplace)
     const marketIdentity = specIdentity(marketSpec)
-    const { index, revision, checkout } = await this.load(marketSpec, context, pins?.marketRevision)
+    const { index, revision, checkout, links } = await this.load(marketSpec, context, pins?.marketRevision)
     if (index === undefined) throw new HarnessError('manifest-not-found', `${describeSpec(marketSpec)} has no marketplace.json`)
     if (pins?.marketRevision !== undefined && revision !== pins.marketRevision) throw changed('the marketplace', revision ?? 'none', pins.marketRevision)
     const entry = index.entries.find(item => item.name === origin.entry)
@@ -849,11 +890,15 @@ export class RemotePlugins {
       if (!local && pins !== undefined && pins.revision !== revision) throw changed(entry.name, revision ?? 'none', pins.revision)
       return this.staged(async (stage) => {
         const root = join(stage, safeName(entry.name))
-        const skipped = copyTree(from, root, boundary)
-        this.applyEntry(root, entry, dialect)
+        // A link may lead elsewhere in the marketplace: Claude Code copies its target in its place
+        // (https://code.claude.com/docs/en/plugins/host-marketplace.md#share-files-within-a-marketplace-with-symlinks).
+        const skipped = copyTree(from, root, boundary, undefined, { linkRoot: boundary ?? from, ...(links !== undefined ? { links } : {}) })
+        this.applyEntry(root, entry, dialect, index)
+        const inside = toPosix(relative(boundary!, from))
+        const open = local ? from : marketSpec.kind === 'git' ? inputOfSpec(inside.length > 0 ? { ...marketSpec, subpath: inside } : marketSpec, revision) : undefined
         return local
-          ? { root, dialect, origin: resolvedOrigin, identity, source: from, revision: LOCAL_REVISION, ...linkWarnings(skipped) }
-          : { root, dialect, origin: resolvedOrigin, identity, source: `${describeSpec(marketSpec)} → ${entry.name}`, ...(page !== undefined ? { page } : {}), revision: revision!, ...market, ...linkWarnings(skipped) }
+          ? { root, dialect, origin: resolvedOrigin, identity, source: from, revision: LOCAL_REVISION, open, ...linkWarnings(skipped) }
+          : { root, dialect, origin: resolvedOrigin, identity, source: `${describeSpec(marketSpec)} → ${entry.name}`, ...(page !== undefined ? { page } : {}), revision: revision!, ...market, ...(open !== undefined ? { open } : {}), ...linkWarnings(skipped) }
       })
     }
     const problem = this.problemOf(entry.source)
@@ -885,20 +930,22 @@ export class RemotePlugins {
         return this.staged(async (stage) => {
           const root = join(stage, safeName(basename(from)))
           const skipped = copyTree(from, root)
-          return { ...common, root, dialect: marketDialect ?? detectSource(root), revision: LOCAL_REVISION, ...linkWarnings(skipped) }
+          return { ...common, root, dialect: marketDialect ?? detectSource(root), revision: LOCAL_REVISION, open: spec.path, ...linkWarnings(skipped) }
         })
       }
       case 'git': {
-        const { dir: checkout, sha } = await this.fetcher.checkout(spec, context)
+        const { dir: checkout, sha, links } = await this.fetcher.checkout(spec, context)
         if (pins !== undefined && sha !== pins.revision) throw changed('the source', sha, pins.revision)
-        const from = RemoteFetcher.inside(checkout, spec.subpath)
+        const from = RemoteFetcher.inside(checkout, spec.subpath, links)
         const name = entry?.name ?? (spec.subpath !== undefined ? basename(spec.subpath) : spec.github?.repo ?? basename(spec.url).replace(/\.git$/u, ''))
         const dialect = marketDialect ?? detectSource(from)
         return this.staged(async (stage) => {
           const root = join(stage, safeName(name))
-          const skipped = copyTree(from, root, checkout)
+          // A plugin of its own: its links must stay inside its own folder.
+          const skipped = copyTree(from, root, checkout, undefined, { links })
           if (entry !== undefined) this.applyEntry(root, entry, dialect)
-          return { ...common, root, dialect, revision: sha, ...linkWarnings(skipped) }
+          const open = inputOfSpec(spec, sha)
+          return { ...common, root, dialect, revision: sha, ...(open !== undefined ? { open } : {}), ...linkWarnings(skipped) }
         })
       }
       case 'npm': {
@@ -918,6 +965,7 @@ export class RemotePlugins {
             root: dir,
             dialect: marketDialect ?? detectSource(dir),
             revision: found.version,
+            open: `npm:${found.name}@${found.version}`,
             integrity: found.integrity,
             registry: found.registry,
             npm: { name: found.name, dependencies },
@@ -936,46 +984,20 @@ export class RemotePlugins {
   }
 
   /**
-   * A Claude Code marketplace entry is also manifest (code.claude.com, "How an
-   * entry combines with plugin.json"): with no `plugin.json`, the entry is the
-   * manifest; with one, the entry's component fields are added to it unless the
-   * entry says `"strict": false`, where they conflict. The copy is Harness
-   * Forge's own, so the combined manifest is written into it and read by the
-   * scanner like any other.
+   * A Claude Code marketplace entry is also manifest (code.claude.com, "How an entry combines with plugin.json"). The
+   * copy is Harness Forge's own: the entry is recorded in it ({@link recordEntry}) and every read of the copy combines
+   * it with the plugin's own `plugin.json` as Claude Code does ({@link combineEntry}). A `strict: false` entry that
+   * conflicts is refused here, as Claude Code fails to load it.
    */
-  private applyEntry(root: string, entry: MarketplaceEntry, dialect: string): void {
+  private applyEntry(root: string, entry: MarketplaceEntry, dialect: string, index?: Pick<MarketplaceIndex, 'root'>): void {
     if (dialect !== 'claude-code') return
-    const path = join(root, '.claude-plugin', 'plugin.json')
-    const fields = entry.fields
-    const own = existsSync(path) ? (() => {
-      try {
-        const value: unknown = JSON.parse(readFileSync(path, 'utf8'))
-        return isPlainObject(value) ? value : undefined
-      } catch {
-        return undefined
-      }
-    })() : undefined
-    const declared = COMPONENT_FIELDS.filter(key => fields[key] !== undefined)
-    if (own !== undefined) {
-      if (declared.length === 0) return
-      if (fields['strict'] === false) throw new HarnessError('manifest-invalid', `Plugin ${entry.name} has conflicting manifests: both plugin.json and marketplace entry specify components`)
-      const merged: Record<string, unknown> = { ...own }
-      for (const key of declared) {
-        if (key === 'hooks') {
-          merged['hooks'] = isPlainObject(fields['hooks']) && isPlainObject(own['hooks']) ? { ...own['hooks'], ...fields['hooks'] } : fields['hooks']
-          continue
-        }
-        const list = (value: unknown): unknown[] => value === undefined ? [] : Array.isArray(value) ? value : [value]
-        // Appended paths supplement the default directory; the scanner reads an explicit command list instead of it, so it is named.
-        merged[key] = [...list(own[key] ?? (key === 'commands' ? './commands' : undefined)), ...list(fields[key])]
-      }
-      writeFileSync(path, `${JSON.stringify(merged, null, 2)}\n`, 'utf8')
-      return
-    }
-    const manifest: Record<string, unknown> = { name: entry.name }
-    for (const [key, value] of Object.entries(fields)) if (!ENTRY_ONLY.has(key)) manifest[key] = value
+    // An entry fetched from elsewhere (git, npm, an archive) is never the marketplace root.
+    const read = index !== undefined ? entryManifestOf(index, entry) : { name: entry.name, fields: entry.fields, atMarketplaceRoot: false }
+    const own = readJsonObject(join(root, '.claude-plugin', 'plugin.json'))
+    const combined = combineEntry(own, read)
+    if (combined.conflict !== undefined) throw new HarnessError('manifest-invalid', combined.conflict)
     mkdirSync(join(root, '.claude-plugin'), { recursive: true })
-    writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+    recordEntry(root, read)
   }
 
   // --- files ------------------------------------------------------------------------

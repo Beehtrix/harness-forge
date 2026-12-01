@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { McpComponent } from '@kirkchinese/harness-forge-core'
-import { expandVariables, foreignServerName, mcpClientConfig, mcpServerName, mountMcp, UnsupportedMcpTransportError, type RemoteMcpHost } from '../src/mcp/mount.js'
+import { expandVariables, foreignServerName, mcpClientConfig, mcpServerName, mountMcp, pluginDataDir, UnsupportedMcpTransportError, type RemoteMcpHost } from '../src/mcp/mount.js'
 import { McpAuthStore } from '../src/mcp/auth.js'
 // @ts-expect-error -- plain ESM fixture without type declarations
 import { startOAuthMcpServer } from './fixtures/oauth-mcp-server.mjs'
@@ -23,7 +24,9 @@ describe('expandVariables', () => {
     const env = { HOME_DIR: '/home/a', EMPTY: '' }
     expect(expandVariables('${CLAUDE_PLUGIN_ROOT}/bin', vars, env)).toBe(`${ROOT}/bin`)
     expect(expandVariables('${CLAUDE_PLUGIN_DATA}/db', vars, env)).toBe(`${DATA}/db`)
-    expect(expandVariables('${PLUGIN_ROOT}', vars, env)).toBe(ROOT)
+    // `${PLUGIN_ROOT}` is not a Claude Code variable: it reads the environment like any other.
+    expect(expandVariables('${PLUGIN_ROOT}', vars, env)).toBe('')
+    expect(expandVariables('${PLUGIN_ROOT}', { ...vars, dialect: 'agent-plugins' }, env)).toBe(ROOT)
     expect(expandVariables('${HOME_DIR}/x', vars, env)).toBe('/home/a/x')
     expect(expandVariables('${MISSING:-fallback}', vars, env)).toBe('fallback')
     expect(expandVariables('${EMPTY:-used}', vars, env)).toBe('used')
@@ -62,7 +65,7 @@ describe('mcpClientConfig', () => {
       command: './bin/server.js',
       args: ['--root', '${CLAUDE_PLUGIN_ROOT}/data'],
       env: { TOKEN: '${CLAUDE_PLUGIN_DATA}/token' },
-      cwd: '${PLUGIN_ROOT}/work',
+      cwd: '${CLAUDE_PLUGIN_ROOT}/work',
     }), 'plugin_demo_demo', vars)
     expect(config).toMatchObject({ serverName: 'plugin_demo_demo', transport: 'stdio', failOnStartupError: true })
     expect(config['command']).toBe(join(ROOT, 'bin/server.js'))
@@ -101,6 +104,13 @@ function authStore(open: (url: string) => Promise<void> = async () => {}): McpAu
 
 const stdioHost: RemoteMcpHost = { auth: new McpAuthStore(tmpdir()), onState: () => {} }
 
+/** A plugin root and data directory on disk: a stdio mount creates the one and checks the other. */
+function liveVars(): { pluginRoot: string; dataDir: string } {
+  const root = mkdtempSync(join(tmpdir(), 'harness-forge-mcp-'))
+  temporary.push(root)
+  return { pluginRoot: root, dataDir: join(root, 'data') }
+}
+
 describe('mountMcp', () => {
   it('waits for the official client instance to become ready', async () => {
     let mountedConfig: unknown
@@ -111,7 +121,7 @@ describe('mountMcp', () => {
         return Object.assign(Promise.resolve(), { dispose: async () => {} })
       },
     }
-    const mount = await mountMcp(ctx as unknown as Context, component({ transport: 'stdio', command: 'node', args: ['server.js'] }), 'demo', vars, stdioHost)
+    const mount = await mountMcp(ctx as unknown as Context, component({ transport: 'stdio', command: 'node', args: ['server.js'] }), 'demo', liveVars(), stdioHost)
     expect(mountedConfig).toMatchObject({ serverName: 'demo', transport: 'stdio' })
     expect(mount.serverName).toBe('demo')
   })
@@ -121,12 +131,16 @@ describe('mountMcp', () => {
     const ctx = {
       get: () => undefined,
       plugin() {
-        const failure = Promise.reject(new Error('outer', { cause: new Error('Connection closed') }))
+        const failure = Promise.reject(new Error('outer', { cause: Object.assign(new Error('Connection closed'), { code: 'CONNECTION_CLOSED' }) }))
         failure.catch(() => {})
         return Object.assign(failure, { dispose: async () => { disposed = true } })
       },
     }
-    await expect(mountMcp(ctx as unknown as Context, component({ transport: 'stdio', command: 'node' }), 'demo', vars, stdioHost)).rejects.toThrow(/Connection closed/u)
+    // What the server says is not kept by the client: the reason starts it once more on its own to tell.
+    const failing = component({ transport: 'stdio', command: 'node', args: ['-e', 'process.stderr.write("npm error enoent here\\n"); process.exit(254)'] })
+    const error = await mountMcp(ctx as unknown as Context, failing, 'demo', liveVars(), stdioHost).catch((caught: unknown) => caught as Error)
+    expect(error.message).toMatch(/Connection closed/u)
+    expect(error.message).toMatch(/exited with code 254; its last stderr lines:\nnpm error enoent here/u)
     expect(disposed).toBe(true)
   })
 
@@ -140,23 +154,54 @@ describe('mountMcp', () => {
         return Object.assign(Promise.resolve(config), { dispose: async () => {} })
       },
     }
-    const mount = await mountMcp(ctx as unknown as Context, component({ transport: 'stdio', command: 'node', args: ['server.js'], env: { TOKEN: '${HOME_TOKEN:-none}' } }), 'plugin_demo_db', { ...vars, env: { SETTING: 'on' } }, stdioHost)
+    const live = liveVars()
+    const mount = await mountMcp(ctx as unknown as Context, component({ transport: 'stdio', command: 'node', args: ['server.js'], env: { TOKEN: '${HOME_TOKEN:-none}' } }), 'plugin_demo_db', { ...live, env: { SETTING: 'on' } }, stdioHost)
     expect(mount).toMatchObject({ serverName: 'plugin_demo_db', catalog: true })
     expect(added).toHaveLength(1)
-    expect(added[0]).toMatchObject({ name: 'plugin_demo_db', enabled: true, transport: 'stdio', args: ['server.js'], env: { SETTING: 'on', TOKEN: 'none', CLAUDE_PLUGIN_ROOT: vars.pluginRoot } })
+    expect(added[0]).toMatchObject({ name: 'plugin_demo_db', enabled: true, transport: 'stdio', args: ['server.js'], env: { SETTING: 'on', TOKEN: 'none', CLAUDE_PLUGIN_ROOT: live.pluginRoot } })
     expect(String(added[0]?.['command'])).toMatch(/node(\.exe)?$/iu)
     await mount.dispose()
     expect(removed).toBe(1)
     // A session-scoped mount stays out of the process-wide catalog.
-    const direct = await mountMcp(ctx as unknown as Context, component({ transport: 'stdio', command: 'node' }), 'demo', vars, stdioHost, { catalog: false })
+    const direct = await mountMcp(ctx as unknown as Context, component({ transport: 'stdio', command: 'node' }), 'demo', live, stdioHost, { catalog: false })
     expect(direct.catalog).toBeUndefined()
     expect(added).toHaveLength(1)
   })
 
   it('names the missing program of a stdio server', async () => {
     const ctx = { get: () => undefined, plugin: () => { throw new Error('must not spawn') } }
-    await expect(mountMcp(ctx as unknown as Context, component({ transport: 'stdio', command: 'archcore-not-installed', args: ['mcp'] }), 'demo', vars, stdioHost))
+    await expect(mountMcp(ctx as unknown as Context, component({ transport: 'stdio', command: 'archcore-not-installed', args: ['mcp'] }), 'demo', liveVars(), stdioHost))
       .rejects.toThrow(/needs the program "archcore-not-installed", which is not installed/u)
+  })
+
+  // The chrome-devtools-mcp plugin starts `npx --prefix ${CLAUDE_PLUGIN_DATA} chrome-devtools-mcp@1.14.0`: npm exits
+  // with ENOENT when the prefix does not exist, and the client then says only "Connection closed".
+  it('exists before a server that is given it starts', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'harness-forge-mcp-'))
+    temporary.push(root)
+    const program = join(root, 'npx-stub.cjs')
+    writeFileSync(program, [
+      '#!/usr/bin/env node',
+      "const fs = require('node:fs')",
+      "const at = process.argv.indexOf('--prefix')",
+      "if (at === -1 || !fs.statSync(process.argv[at + 1], { throwIfNoEntry: false })?.isDirectory()) { process.stderr.write('npm error code ENOENT\\n'); process.exit(254) }",
+      "fs.writeFileSync(require('node:path').join(process.argv[at + 1], 'started'), process.env.CLAUDE_PLUGIN_DATA ?? '')",
+    ].join('\n'))
+    const data = pluginDataDir(join(root, 'forge-data'), 'claude-code:chrome-devtools-mcp')
+    let started: unknown
+    const ctx = {
+      get: () => undefined,
+      plugin(_module: unknown, config: { command: string; args: string[]; env: Record<string, string> }) {
+        // What DSH's MCP client does with the configuration: start the program with its arguments and environment.
+        started = spawnSync(config.command, config.args, { env: { ...process.env, ...config.env } }).status
+        return Object.assign(Promise.resolve(), { dispose: async () => {} })
+      },
+    }
+    const host: RemoteMcpHost = { auth: new McpAuthStore(join(root, 'auth')), onState() {} }
+    const server = component({ transport: 'stdio', command: process.execPath, args: [program, '--prefix', '${CLAUDE_PLUGIN_DATA}', 'chrome-devtools-mcp@1.14.0'] })
+    await mountMcp(ctx as unknown as Context, server, 'plugin_chrome-devtools-mcp_chrome-devtools', { pluginRoot: root, dataDir: data }, host)
+    expect(started).toBe(0)
+    expect(existsSync(join(data, 'started'))).toBe(true)
   })
 
   it('signs in to an OAuth-protected remote server, then reconnects with the stored token', async () => {

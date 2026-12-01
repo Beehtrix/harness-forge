@@ -71,7 +71,7 @@ export function startMods(ctx: Context, forge: HarnessForge): Disposer {
   parts.add('mod mounter', () => forge.registerMounter('claude-mod', {
     mount: async ({ component, plugin }) => {
       if (component.kind !== 'code') throw new HarnessError('component-failed', `action expects code: ${component.id}`)
-      const mount = await mountClaudeMod(mods, component, plugin, bundler)
+      const mount = await mountClaudeMod(mods, component, plugin, bundler, forge.userConfig.saved(plugin.id))
       return { outcome: mounted(component, 'L1b', `claude-mod ${mount.name} (${mount.tier})`), disposer: mount.dispose }
     },
   }))

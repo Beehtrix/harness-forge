@@ -1,9 +1,23 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { OpenCodeRuntime } from '../src/opencode/runtime.js'
+import { realLauncher } from './launchers.js'
+
+/**
+ * These tests run a plugin in a real Bun, given by path (`BUN_PATH`): from PATH the launcher stubs would answer,
+ * and the runtime would install Bun from the npm registry for every test. Without a Bun on this machine they are
+ * skipped; CI installs one.
+ */
+const BUN = realLauncher('bun')
+const savedBunPath = process.env['BUN_PATH']
+beforeAll(() => { if (BUN !== undefined) process.env['BUN_PATH'] = BUN })
+afterAll(() => {
+  if (savedBunPath === undefined) delete process.env['BUN_PATH']
+  else process.env['BUN_PATH'] = savedBunPath
+})
 
 const temporary: string[] = []
 const disposers: Array<() => unknown> = []
@@ -98,7 +112,7 @@ function setup() {
   return { root, runtime, component, plugin, agent, tools, rewrites, observed, call }
 }
 
-describe('OpenCode runtime', () => {
+describe.skipIf(BUN === undefined)('OpenCode runtime', () => {
   it('loads a V1 plugin in Bun, offers its tool and runs it with OpenCode\'s context', async () => {
     const { runtime, component, plugin, tools, agent } = setup()
     const mount = await runtime.mount(component as never, plugin as never)
