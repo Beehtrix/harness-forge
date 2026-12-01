@@ -428,6 +428,7 @@ describe('HookBroker — prompts, sessions and turns', () => {
     expect(await hooks.emit('tools/pre-execute', exec(agent, 'read', { file_path: 'a' }), allow)).toEqual({ kind: 'allow' })
     await hooks.broker.drain()
     expect(notices(agent)).toEqual([])
+    expect(JSON.stringify(agent.session.snapshotEvents())).not.toMatch(/"decision":"block"/u)
   })
 
   it('counts a marker-only run of a once-only skill hook as done, so it runs once', async () => {

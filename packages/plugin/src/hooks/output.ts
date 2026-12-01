@@ -118,7 +118,7 @@ export function decodeAsyncRun(event: string, dialect: HookDialect, run: RawRun)
  *   (https://code.claude.com/docs/en/hooks.md, "Run hooks in the background" and "How async hooks execute"). The
  *   `async` configuration field is the documented form; the stdout line is not mentioned there.
  *
- * So only a first line that is exactly the marker counts: an object with `async: true` and, optionally, a numeric
+ * So only a first non-empty line that is exactly the marker counts: an object with `async: true` and, optionally, a numeric
  * `asyncTimeout`, nothing else. A marker anywhere else, or one with other fields, is ordinary output (and stays a
  * parse failure when it makes stdout hold several JSON values). Where the marker stands, the run is read as a
  * background run: its response is the first other JSON object line, and plain text is ignored.
@@ -126,7 +126,13 @@ export function decodeAsyncRun(event: string, dialect: HookDialect, run: RawRun)
  * Harness Forge reads the output after the process exits, so the hook is not detached while it runs: what it takes
  * from Claude Code's behaviour is that the run cannot block and its response is delivered like an async hook's.
  *
- * @returns the output of the run without the marker line, or undefined when the first line is not a marker.
+ * The response is the FIRST other JSON object line, as that comment says. A hook configured with `async: true` goes through
+ * {@link decodeAsyncRun}, which takes the last object when every line is JSON; that older rule is left as it was, since
+ * only the marker form has a source that names the order.
+ *
+ * @returns `response`, the first JSON object line after the marker that is not itself a marker (empty when there is
+ *   none), or undefined when the first non-empty line is not a marker. `asyncTimeout` is checked for its type and not
+ *   used: the hook keeps the timeout its handler has.
  */
 export function asyncMarkerRest(stdout: string): { readonly response: string } | undefined {
   const lines = stdout.split(/\r?\n/u)

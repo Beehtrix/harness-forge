@@ -250,11 +250,13 @@ export class HookEngine {
     // A Claude Code hook that prints the `{"async": true}` line first runs as a background hook (see `asyncMarkerRest`).
     const marker = handler.type === 'command' && source.dialect === 'claude-code' && outcome.failure?.kind !== 'cancelled' ? asyncMarkerRest(outcome.stdout) : undefined
     if (marker !== undefined) {
-      const decoded = decodeAsyncRun(occurrence.event, source.dialect, { ...outcome, stdout: marker.response })
+      const run = decodeAsyncRun(occurrence.event, source.dialect, { ...outcome, stdout: marker.response })
+      // The run cannot block, so no block is recorded for it; one that failed or exited 2 does not count as done for `once`.
+      const { block, ...decoded } = run
       record(outcome, decoded)
       if (agent !== undefined) this.deliverAsync(agent, source, handler as CommandHandler, occurrence.event, decoded, outcome)
-      // A run that went through is a result with nothing to apply, so `once` hooks count it as done; a failed one is not.
-      return decoded.error === undefined && decoded.block === undefined
+      // A run that went through is a result with nothing to apply, so `once` hooks count it as done.
+      return run.error === undefined && block === undefined
         ? { source, handler, decoded: { failed: false }, label, ...(tool !== undefined ? { toolName: tool.name } : {}) }
         : undefined
     }
