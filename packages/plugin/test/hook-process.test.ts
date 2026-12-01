@@ -2,7 +2,9 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { runProcess, treeKillCommand } from '../src/hooks/process.js'
+import type { ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { killProcessTree, runProcess, treeKillCommand } from '../src/hooks/process.js'
 
 const temporary: string[] = []
 afterEach(() => {
@@ -72,6 +74,17 @@ describe('runProcess cancellation', () => {
     expect(treeKillCommand(4242, 'win32')).toEqual({ file: 'taskkill', args: ['/T', '/F', '/PID', '4242'] })
     expect(treeKillCommand(4242, 'linux')).toBeUndefined()
     expect(treeKillCommand(4242, 'darwin')).toBeUndefined()
+  })
+
+  it('reports a Windows tree kill that taskkill could not do (the launcher was already gone)', async () => {
+    const TASKKILL_NOT_FOUND = 128
+    const reports: string[] = []
+    const target = Object.assign(new EventEmitter(), { pid: 4242, kill: () => true }) as unknown as ChildProcess
+    const killer = Object.assign(new EventEmitter(), { unref() {} })
+    killProcessTree(target, { platform: 'win32', report: message => reports.push(message), spawner: () => killer as unknown as ChildProcess })
+    killer.emit('exit', TASKKILL_NOT_FOUND, null)
+    expect(reports).toHaveLength(1)
+    expect(reports[0]).toMatch(/taskkill .*4242.*code 128/u)
   })
 })
 

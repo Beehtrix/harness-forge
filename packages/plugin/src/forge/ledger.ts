@@ -16,6 +16,7 @@ import {
   dialects,
   fingerprintPlugin,
   HarnessError,
+  NoPartsError,
   dialectOf,
   harnessInstalls,
   type HarnessInstalls,
@@ -33,10 +34,13 @@ import {
   type ReceiptComponent,
 } from '@kirkchinese/harness-forge-core'
 import { pluginDataDir } from '../mcp/mount.js'
-import { writeReceipt, readReceipt } from './receipts.js'
-import { messageOf } from '../shared/util.js'
+import { deleteReceipt, isPrunable, neededForUndo, readReceipt, receiptIds, receiptPath, receiptsToPrune, writeReceipt } from './receipts.js'
+import { loggerOf, messageOf } from '../shared/util.js'
 import { mountKindOf, ROW_OF_KIND, type MountKind, type Mounter, type MountScope } from './contract.js'
 import { LiveMounts } from './live-mounts.js'
+import type { UserConfigStore } from './user-config-store.js'
+import { effectiveValues, missingOptions, userConfigOptions, type UserConfigOption, type UserConfigValue } from '../shared/user-config.js'
+import { redactSecrets, rememberSensitiveDefaults } from '../shared/secret-values.js'
 import { followingChanges, followingOf, newHarnessInstall, withHarnessInstall, type Following } from './follow.js'
 import {
   isTransient,
@@ -106,6 +110,11 @@ export interface LiveInstall {
 /** Observations kept per component: the newest per signal, bounded. */
 const MAX_OBSERVATIONS = 96
 const PERSIST_DELAY_MS = 500
+/**
+ * How long after startup or an apply receipts are pruned: past the burst of applies a start makes (every row that
+ * starts re-applies its kind), so pruning runs once, when the ledger is quiet, not on the way of a page load.
+ */
+const PRUNE_DELAY_MS = 5_000
 const GLOBAL_SCOPE: MountScope = {}
 
 /** The outcome of a component whose row is off. */
@@ -149,6 +158,24 @@ function skipped(componentId: string, message: string): ComponentOutcome {
   return { componentId, status: 'skipped', level: 'L0', evidence: 'source', message }
 }
 
+/** What an outcome's message starts with when a part waits for `userConfig` values; the keys follow. */
+export const NEEDS_CONFIGURATION = 'needs configuration: '
+
+/** The outcome of a part that does not start until the person gives the required options it uses. */
+export function needsConfiguration(componentId: string, keys: readonly string[]): ComponentOutcome {
+  return { componentId, status: 'skipped', level: 'L0', evidence: 'source', message: `${NEEDS_CONFIGURATION}${keys.join(', ')}`, skippedBy: 'needs-configuration' }
+}
+
+/** The kinds of mount whose parts substitute or export `userConfig` values, and wait for the required ones. */
+const CONFIGURED_KINDS: ReadonlySet<MountKind> = new Set(['mcp', 'hooks'])
+
+/** A plugin's `userConfig` at one apply: what it declares, what is saved, and the values its parts get. */
+interface PluginConfig {
+  readonly declared: readonly UserConfigOption[]
+  readonly saved: Readonly<Record<string, UserConfigValue>>
+  readonly values: Readonly<Record<string, string>>
+}
+
 /**
  * The installations: the in-memory registry, plan application, undo and
  * teardown, runtime evidence and the durable ledger, every mutation through
@@ -161,6 +188,15 @@ export class Ledger {
   disposed = false
   queue: Promise<unknown> = Promise.resolve()
   persistTimer: NodeJS.Timeout | undefined
+  /** The receipt pruning scheduled and not yet run (see {@link schedulePrune}). */
+  pruneTimer: NodeJS.Timeout | undefined
+  /** Settles when the scheduled pruning has run; undefined while none is scheduled or running. */
+  pendingPrune: Promise<void> | undefined
+  /** How long after startup or an apply receipts are pruned (tests shorten it). */
+  pruneDelayMs = PRUNE_DELAY_MS
+  private pruneSettle: (() => void) | undefined
+  /** Files in the receipts folder that are not receipts pruning may delete, each logged once. */
+  private readonly foreignReceiptFiles = new Set<string>()
   /** Records being applied (restored at startup, or followed to their harness's change) and how many are done. */
   private progress: { done: number; total: number } = { done: 0, total: 0 }
   /** The last unreadable-record problem reported per harness, so each is said once, not at every page load. */
@@ -169,6 +205,8 @@ export class Ledger {
   private following: Promise<void> | undefined
   /** Why the ledger may not be written (unreadable at startup, or a newer Harness Forge's); while set, it never is. */
   private writeRefusal: { readonly message: string; readonly suggestion: string } | undefined
+  /** The `userConfig` values people gave; without it, parts get the declared defaults. */
+  userConfig: UserConfigStore | undefined
 
   constructor(
     readonly ctx: Context,
@@ -177,6 +215,9 @@ export class Ledger {
     /** Where a withdrawal that failed, or a ledger read only in part, is recorded (the shared service's faults). */
     private readonly fault?: (error: unknown) => void,
   ) {}
+
+  /** Whether a plugin root is a copy in Harness Forge's own store of remote plugins, where older copies may hold the entry as `plugin.json`. */
+  forgeCopy: (root: string) => boolean = () => false
 
   private readonly faultOf = (error: unknown): void => { this.fault?.(error) }
 
@@ -336,6 +377,7 @@ export class Ledger {
       }
     }
     this.persist()
+    this.schedulePrune()
   }
 
   /** Restore one record, following its harness: to the folder of a new version, or detached when no longer run. */
@@ -541,6 +583,8 @@ export class Ledger {
     if (invalid !== undefined) {
       throw new HarnessError('manifest-invalid', `${plugin.root}: ${invalid.message}; the plugin was not imported`, { suggestion: 'Fix the manifest and import it again.' })
     }
+    // A folder of nothing is not a plugin: refused, not installed empty. One installed already keeps its record.
+    if (plugin.components.length === 0 && !this.live.has(plugin.id)) throw new NoPartsError(plugin.root)
     const plan = planPlugin(plugin)
     this.plans.set(plan.id, plan)
     return plan
@@ -549,8 +593,9 @@ export class Ledger {
   /**
    * Apply a plan: every action without a live registration mounts.
    * @param only - mount only this kind's actions; the others keep their outcome.
+   * @param part - mount only this component's actions (Retry); every other part keeps its outcome and its registrations.
    */
-  async applyNow(plan: Plan, only?: MountKind): Promise<ApplyResult> {
+  async applyNow(plan: Plan, only?: MountKind, part?: string): Promise<ApplyResult> {
     this.assertAlive()
     const plugin = this.scanRoot(plan.root, plan.source)
     const fingerprint = fingerprintPlugin(plugin)
@@ -583,6 +628,7 @@ export class Ledger {
     const startedAt = new Date().toISOString()
     const receiptActions: ReceiptAction[] = []
     const used = new Set<Mounter>()
+    const config = await this.configOf(plugin)
 
     for (const action of plan.actions) {
       const component = action.componentId === undefined ? undefined : components.get(action.componentId)
@@ -590,7 +636,7 @@ export class Ledger {
         receiptActions.push({ actionId: action.id, kind: action.kind, name: action.name, status: 'failed' })
         continue
       }
-      if (mounts.has(action.id)) {
+      if (mounts.has(action.id) || (part !== undefined && component.id !== part)) {
         receiptActions.push({ actionId: action.id, kind: action.kind, name: action.name, status: 'skipped' })
         continue
       }
@@ -611,6 +657,16 @@ export class Ledger {
         receiptActions.push({ actionId: action.id, kind: action.kind, name: action.name, status: 'skipped' })
         continue
       }
+      // A part that uses a required option nobody gave yet never starts with it empty: it waits for the value.
+      const missing = CONFIGURED_KINDS.has(kind) ? missingOptions(plugin, component, config.declared, config.saved) : []
+      if (missing.length > 0) {
+        const live = mounts.componentIds().has(component.id)
+        if (!live) {
+          outcomes.set(component.id, needsConfiguration(component.id, missing))
+          receiptActions.push({ actionId: action.id, kind: action.kind, name: action.name, status: 'skipped' })
+          continue
+        }
+      }
       if (mounter === undefined) {
         outcomes.set(component.id, inactive(component.id, kind))
         receiptActions.push({ actionId: action.id, kind: action.kind, name: action.name, status: 'skipped' })
@@ -624,6 +680,7 @@ export class Ledger {
           plugin,
           dataDir: pluginDataDir(this.dataRoot, plugin.id),
           scope: GLOBAL_SCOPE,
+          userConfig: config.values,
           commandNames,
           takenNames: () => this.allCommandNames(plugin.id),
         })
@@ -643,7 +700,9 @@ export class Ledger {
           ...(applied.outcome.message !== undefined ? { undoToken: applied.outcome.message } : {}),
         })
       } catch (error: unknown) {
-        const info = error instanceof HarnessError ? error.toJSON() : { code: 'runtime-failed' as const, message: messageOf(error) }
+        const raw = error instanceof HarnessError ? error.toJSON() : { code: 'runtime-failed' as const, message: messageOf(error) }
+        // What a server wrote while failing may quote a sensitive value it was given.
+        const info = { ...raw, message: redactSecrets(raw.message) }
         outcomes.set(component.id, { componentId: component.id, status: 'failed', level: 'L0', evidence: 'runtime', message: info.message })
         receiptActions.push({ actionId: action.id, kind: action.kind, name: action.name, status: 'failed', error: info })
       }
@@ -651,6 +710,10 @@ export class Ledger {
 
     // The delegation tool restarts on each agent change; the next request must see them all.
     for (const mounter of used) await mounter.settle?.(GLOBAL_SCOPE).catch(() => undefined)
+    // A part the plugin no longer has (its source dropped it, or a newer scanner reads its layout as its harness
+    // does) leaves the record, unless a registration of it is still live and must stay shown.
+    const stillLive = mounts.componentIds()
+    for (const componentId of [...outcomes.keys()]) if (!components.has(componentId) && !stillLive.has(componentId)) outcomes.delete(componentId)
     let record: InstalledPluginRecord
     let receipt: Receipt
     let applied: boolean
@@ -693,6 +756,7 @@ export class Ledger {
       else this.live.delete(plugin.id)
       throw error
     }
+    this.schedulePrune()
     return {
       plugin,
       compat: record.compat ?? assess(plugin, [...outcomes.values()]),
@@ -748,6 +812,84 @@ export class Ledger {
   }
 
   /**
+   * Prune receipts once the ledger is quiet: {@link pruneDelayMs} after the last startup or successful apply, on the
+   * ledger's queue, so no operation is in progress while it runs. Another apply before then puts it off again.
+   */
+  schedulePrune(): void {
+    if (this.disposed) return
+    if (this.pruneTimer !== undefined) clearTimeout(this.pruneTimer)
+    if (this.pruneSettle === undefined) this.pendingPrune = new Promise<void>((resolve) => { this.pruneSettle = resolve })
+    this.pruneTimer = setTimeout(() => {
+      this.pruneTimer = undefined
+      const settle = this.pruneSettle
+      const pending = this.pendingPrune
+      this.pruneSettle = undefined
+      void this.exclusive(() => this.pruneReceiptsNow()).catch(this.faultOf).finally(() => {
+        if (this.pendingPrune === pending) this.pendingPrune = undefined
+        settle?.()
+      })
+    }, this.pruneDelayMs)
+    this.pruneTimer.unref?.()
+  }
+
+  /** Drop a scheduled pruning (the ledger is disposed); whoever waits for it stops waiting. */
+  cancelPrune(): void {
+    if (this.pruneTimer !== undefined) clearTimeout(this.pruneTimer)
+    this.pruneTimer = undefined
+    this.pruneSettle?.()
+    this.pruneSettle = undefined
+    this.pendingPrune = undefined
+  }
+
+  /**
+   * Delete the receipts nothing needs (see `receipts.ts`): each live plugin keeps what undo of it needs, and every
+   * plugin, live or removed, its recent ones up to a cap. A record stops listing receipts that are gone. Nothing is
+   * pruned while the ledger may not be written, nor when the receipts cannot be listed. Runs on the ledger's queue.
+   * @returns the ids deleted.
+   */
+  async pruneReceiptsNow(now = Date.now()): Promise<readonly string[]> {
+    if (this.disposed || this.writeRefusal !== undefined) return []
+    const dir = receiptsDirectory(this.statePath)
+    const ids = receiptIds(dir)
+    if (ids === undefined) return []
+    const present = new Set(ids)
+    // Only a file named `<id>.json` holding a complete receipt of that id is one; any other is left as it is.
+    const receipts = ids.flatMap((name) => {
+      const receipt = readReceipt(name, dir)
+      if (receipt === undefined && !this.foreignReceiptFiles.has(name)) {
+        this.foreignReceiptFiles.add(name)
+        loggerOf(this.ctx)?.warn?.(`harness-forge: ${receiptPath(name, dir)} is not a complete receipt named after its id; it is left as it is`)
+      }
+      return receipt ?? []
+    })
+    const read = new Map(receipts.map(receipt => [receipt.id, receipt]))
+    const keep = new Set<string>()
+    for (const install of this.live.values()) for (const id of neededForUndo(install.record.receipts ?? [], id => read.get(id))) keep.add(id)
+    const gone = new Set<string>()
+    // Undo's view above takes every receipt that reads; only those this version fully understands may go.
+    for (const id of receiptsToPrune(receipts.filter(isPrunable), keep, now)) {
+      // Its id is the name of the file it was read from (see `readReceipt`): that file, and only it, goes.
+      if (!present.has(id)) continue
+      try {
+        deleteReceipt(id, dir)
+        gone.add(id)
+      } catch (error: unknown) {
+        this.faultOf(error)
+      }
+    }
+    let changed = false
+    for (const install of this.live.values()) {
+      const listed = install.record.receipts ?? []
+      const left = listed.filter(id => present.has(id) && !gone.has(id))
+      if (left.length === listed.length) continue
+      install.record = { ...install.record, receipts: left }
+      changed = true
+    }
+    if (changed) this.persist()
+    return [...gone]
+  }
+
+  /**
    * Switch one component of an installed plugin off (its registrations are
    * released and it stays off across restarts) or on again (it mounts as at
    * install). Returns whether anything changed.
@@ -792,6 +934,73 @@ export class Ledger {
     this.refreshRecord(install)
     this.persist()
     return true
+  }
+
+  /**
+   * A plugin's `userConfig` as this apply uses it: its sensitive values read, and the values of options the plugin no
+   * longer declares dropped (an update keeps the others). A store that cannot be read leaves the declared defaults.
+   */
+  private async configOf(plugin: ForeignPlugin): Promise<PluginConfig> {
+    const declared = userConfigOptions(plugin.manifest)
+    // A sensitive option's default reaches its parts as its value would: what quotes it is redacted alike.
+    rememberSensitiveDefaults(plugin.id, declared.flatMap(option => option.sensitive && option.default !== undefined ? [option.default].flat().map(String) : []))
+    let saved: Readonly<Record<string, UserConfigValue>> = {}
+    if (this.userConfig !== undefined) {
+      try {
+        await this.userConfig.ensure(plugin.id)
+        await this.userConfig.retain(plugin.id, new Map(declared.map(option => [option.key, option.sensitive])))
+        saved = this.userConfig.savedAs(plugin.id, new Set(declared.filter(option => option.sensitive).map(option => option.key)))
+      } catch (error: unknown) {
+        this.faultOf(new Error(`the configuration of ${plugin.id} could not be read: ${messageOf(error)}`))
+      }
+    }
+    return { declared, saved, values: effectiveValues(declared, saved) }
+  }
+
+  /**
+   * Mount parts of an installed plugin again, so they start with its current `userConfig` values: their live
+   * registrations are withdrawn, then the plugin applies as at startup (`applyNow`), which mounts every part with
+   * nothing live and leaves those still waiting for a required option waiting.
+   */
+  async remountNow(pluginId: string, componentIds: ReadonlySet<string>): Promise<void> {
+    this.assertAlive()
+    const install = this.live.get(pluginId)
+    if (install === undefined) throw new HarnessError('not-installed', `no installed plugin ${pluginId}`)
+    if (install.record.detached !== undefined) return
+    const settle = new Set<Mounter>()
+    const { released, failed } = await install.mounts.release(candidate => componentIds.has(candidate.componentId))
+    for (const mount of released) {
+      const mounter = this.mounters.get(mount.kind)
+      if (mounter !== undefined) settle.add(mounter)
+    }
+    for (const mounter of settle) await mounter.settle?.(GLOBAL_SCOPE).catch(() => undefined)
+    for (const { mount, reason } of failed) install.outcomes.set(mount.componentId, failedToSwitchOff(mount.componentId, reason))
+    const stuck = new Set(failed.map(failure => failure.mount.componentId))
+    for (const componentId of componentIds) if (!stuck.has(componentId) && !install.record.disabled?.includes(componentId)) install.outcomes.delete(componentId)
+    await this.applyNow(install.plan ?? this.planNow(install.record.root, install.record.source))
+  }
+
+  /** Whether a part failed to mount and nothing of it is live: what Retry mounts again. */
+  retryable(pluginId: string, componentId: string): boolean {
+    const install = this.live.get(pluginId)
+    if (install === undefined || install.record.detached !== undefined || install.outcomes.get(componentId)?.status !== 'failed') return false
+    const actions = install.plan?.actions.filter(action => action.componentId === componentId) ?? []
+    return actions.length > 0 && !actions.some(action => install.mounts.has(action.id))
+  }
+
+  /**
+   * Mount a part that failed to mount again, through the same path as startup and a row's return (`applyNow`): the
+   * part's row, its switch and its mounter's own rules decide as they did. Only that part mounts: the others keep
+   * their outcome, and a running one is never withdrawn or started again. Returns the part's outcome after.
+   */
+  async retryNow(pluginId: string, componentId: string): Promise<ComponentOutcome | undefined> {
+    this.assertAlive()
+    const install = this.live.get(pluginId)
+    if (install === undefined) throw new HarnessError('not-installed', `no installed plugin ${pluginId}`)
+    if (!this.retryable(pluginId, componentId)) throw new HarnessError('runtime-failed', `${componentId} did not fail to start: there is nothing to retry`)
+    install.outcomes.delete(componentId)
+    await this.applyNow(install.plan ?? this.planNow(install.record.root, install.record.source), undefined, componentId)
+    return this.live.get(pluginId)?.outcomes.get(componentId)
   }
 
   /**
@@ -852,7 +1061,7 @@ export class Ledger {
       if (prior === undefined) continue
       const next = 'clear' in observation
         ? withObservations(prior, (prior.observations ?? []).filter(item => item.signal !== observation.clear))
-        : withObservations(prior, [...prior.observations ?? [], observation])
+        : withObservations(prior, [...prior.observations ?? [], { ...observation, ...(observation.detail !== undefined ? { detail: redactSecrets(observation.detail) } : {}) }])
       install.outcomes.set(componentId, next)
       this.refreshRecord(install)
       this.persistSoon()
@@ -872,12 +1081,13 @@ export class Ledger {
       if (user === undefined) throw new HarnessError('manifest-not-found', `${root} ${dialect.user.emptyMessage}`)
       return user
     }
-    const plugin = scanRoot(root, source)
+    const forgeCopy = this.forgeCopy(root)
+    const plugin = scanRoot(root, source, { forgeCopy })
     // Another installed plugin has this name: this one gets a stable suffix from its root, so both are installed.
     const holder = this.live.get(plugin.id)
     if (holder === undefined || samePath(holder.record.root, root)) return plugin
     const name = `${plugin.name}-${shortHash(resolve(root).toLowerCase(), 6)}`
-    const renamed = scanRoot(root, plugin.source, { name })
+    const renamed = scanRoot(root, plugin.source, { name, forgeCopy })
     return { ...renamed, displayName: plugin.displayName ?? plugin.name, warnings: [...renamed.warnings, { code: 'name-conflict', message: `a plugin named ${plugin.name} is already installed from ${holder.record.root}; this one is installed as ${name}` }] }
   }
 
@@ -889,6 +1099,9 @@ export class Ledger {
     commandNames: Map<string, string>,
     receiptId: string,
   ): InstalledPluginRecord {
+    const produced = new Set(plugin.components.map(component => component.id))
+    // Switched off stays off by component id, for the parts the plugin still has.
+    const disabled = (existing?.record.disabled ?? []).filter(id => produced.has(id))
     const components: InstalledComponentRecord[] = plugin.components.map(component => ({
       kind: component.kind,
       name: component.kind === 'command'
@@ -897,6 +1110,7 @@ export class Ledger {
           ? outcomes.get(component.id)?.message ?? component.name
           : component.name,
       ...(component.path !== undefined ? { path: component.path } : {}),
+      ...(component.kind === 'mcp' && component.transport !== 'stdio' && component.url !== undefined ? { url: component.url } : {}),
     }))
     return {
       id: plugin.id,
@@ -915,8 +1129,9 @@ export class Ledger {
       compat: assess(plugin, [...outcomes.values()]),
       outcomes: [...outcomes.values()],
       receipts: [...(existing?.record.receipts ?? []), receiptId],
-      ...(existing?.record.disabled !== undefined && existing.record.disabled.length > 0 ? { disabled: existing.record.disabled } : {}),
+      ...(disabled.length > 0 ? { disabled } : {}),
       ...this.followed(plugin, existing),
+      ...rederivedOf(existing?.record, produced),
     }
   }
 
@@ -998,6 +1213,18 @@ export class Ledger {
 }
 
 /** The same directory, whatever the case or separators (Windows paths are case-insensitive). */
+/**
+ * What a fresh read dropped from a record: the parts it had an outcome or a switch for that the plugin no longer
+ * produces. A read that drops nothing keeps the last note, so the Migrated screen can still say what changed.
+ */
+function rederivedOf(previous: InstalledPluginRecord | undefined, produced: ReadonlySet<string>): Pick<InstalledPluginRecord, 'rederived'> {
+  if (previous === undefined) return {}
+  const had = new Set([...(previous.outcomes ?? []).map(outcome => outcome.componentId), ...previous.disabled ?? []])
+  const dropped = [...had].filter(id => !produced.has(id)).sort()
+  if (dropped.length > 0) return { rederived: { at: new Date().toISOString(), dropped } }
+  return previous.rederived !== undefined ? { rederived: previous.rederived } : {}
+}
+
 function samePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b)
 }
@@ -1058,6 +1285,7 @@ export function mountsFor(plugin: ForeignPlugin, outcomes: ReadonlyMap<string, C
     mounts.push({
       kind: component.kind === 'agent' ? 'agent' : component.kind === 'code' ? 'code' : component.kind === 'mcp' ? 'mcp' : 'hooks',
       name: component.name,
+      componentId,
       ...(component.kind === 'hooks' ? { events: component.events } : {}),
       status: outcome.status === 'failed' ? 'failed' : 'mounted',
       ...(outcome.status === 'failed' && error !== undefined ? { error } : {}),

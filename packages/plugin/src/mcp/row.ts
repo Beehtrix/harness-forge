@@ -7,13 +7,13 @@
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { HarnessError } from '@kirkchinese/harness-forge-core'
-import { onDsh } from '../dsh/host.js'
+import { dshService, onDsh } from '../dsh/host.js'
 import type { Disposer, McpApi, McpToolVerdict, Mounter, MountScope } from '../forge/contract.js'
 import { FORGE_SERVICE, type HarnessForge } from '../forge/service.js'
-import { McpAuthStore } from './auth.js'
+import { MCP_AUTH_DIRECTORY, McpAuthStore } from './auth.js'
 import { CATALOG_CALL_TOOL, CATALOG_SERVICES, catalogEntry } from './catalog.js'
 import type { RemoteMcp } from './remote.js'
-import { foreignServerName, harnessVariables, mcpServerName, mountMcp, servedByCatalog, type RemoteMcpHost } from './mount.js'
+import { foreignServerName, mcpServerName, mcpVariablesOf, mountMcp, servedByCatalog, type RemoteMcpHost } from './mount.js'
 import { mcpToolPolicy, type McpToolPolicy } from './policy.js'
 import { messageOf } from '../shared/util.js'
 import { mounted, Parts, rowEffect } from '../forge/row.js'
@@ -69,9 +69,20 @@ interface ToolCall {
   readonly agent?: { readonly session?: { readonly header?: { readonly id?: string } } }
 }
 
+/**
+ * The tools a directly mounted server registered in DSH's tool registry, by the name after its `mcp__<server>__`
+ * prefix (the server's own name unless `dsh-mcp-client` had to shorten it); undefined without a registry to read.
+ */
+function registeredTools(ctx: Context, serverName: string): readonly string[] | undefined {
+  const tools = dshService(ctx, 'tools') as { definitions?(): ReadonlyArray<{ readonly name: string }> } | undefined
+  if (typeof tools?.definitions !== 'function') return undefined
+  const prefix = `mcp__${serverName}__`
+  return tools.definitions().flatMap(definition => definition.name.startsWith(prefix) ? [definition.name.slice(prefix.length)] : [])
+}
+
 /** Start the MCP row on the shared service. Returns its teardown. */
 export function startMcp(ctx: Context, forge: HarnessForge): Disposer {
-  const auth = new McpAuthStore(join(forge.dataRoot, 'mcp-auth'))
+  const auth = new McpAuthStore(join(forge.dataRoot, MCP_AUTH_DIRECTORY))
   /**
    * Remote servers that reported a state, by server object: the same name may
    * be mounted process-wide and in several sessions' projects at once, each
@@ -84,6 +95,8 @@ export function startMcp(ctx: Context, forge: HarnessForge): Disposer {
    * policy covers every moment they can be called.
    */
   const servers = new Set<ServerEntry>()
+  /** How to read the tools a process-wide server registered, by component, where they can be read. */
+  const toolLists = new Map<string, () => readonly string[] | undefined>()
 
   const remoteHost = (componentId: string, scope: MountScope = {}): RemoteMcpHost => ({
     auth,
@@ -129,14 +142,16 @@ export function startMcp(ctx: Context, forge: HarnessForge): Disposer {
       const own = pick(named.filter(entry => scoped === null ? entry.pluginId === pluginId : entry.pluginName === scoped[1]))
       return (own ?? (scoped === null ? pick(named.filter(entry => entry.userLevel)) : undefined))?.serverName
     },
+    remoteUrls: () => [...remotes.keys()].filter(server => !server.disposed).map(server => server.url),
+    serverTools: componentId => toolLists.get(componentId)?.(),
   }
 
   const mounter: Mounter = {
-    mount: async ({ component, plugin, dataDir, scope }) => {
+    mount: async ({ component, plugin, dataDir, scope, userConfig }) => {
       if (component.kind !== 'mcp') throw new HarnessError('component-failed', `action expects MCP: ${component.id}`)
       const serverName = mcpServerName(foreignServerName(plugin, component.name))
       // A session's project servers stay in its own context; the catalog is process-wide.
-      const vars = { pluginRoot: plugin.root, dataDir, env: forge.settings.env(), provided: harnessVariables(plugin) }
+      const vars = mcpVariablesOf(plugin, dataDir, forge.settings.env(), userConfig ?? forge.userConfigValues(plugin))
       const policy = mcpToolPolicy(component, serverName)
       const options = { catalog: scope.sessionId === undefined }
       const entry = (route: ServerEntry['route']): ServerEntry => ({
@@ -168,6 +183,13 @@ export function startMcp(ctx: Context, forge: HarnessForge): Disposer {
         servers.delete(server)
         server = moved
       }
+      // What the process-wide server registered, where that can be read: a remote one says, a direct one's are in
+      // DSH's tool registry under its prefix; the catalog says only how many.
+      const remote = mount.remote
+      const listed: (() => readonly string[] | undefined) | undefined = scope.sessionId !== undefined || mount.catalog === true
+        ? undefined
+        : remote !== undefined ? () => remote.toolNames : () => registeredTools(scope.ctx ?? ctx, serverName)
+      if (listed !== undefined) toolLists.set(component.id, listed)
       return {
         outcome: mounted(component, 'L1b', mount.catalog === true ? `${serverName} (capability catalog)` : serverName),
         // A withdrawal that fails leaves the tools registered, so their policy stays until one succeeds.
@@ -175,6 +197,7 @@ export function startMcp(ctx: Context, forge: HarnessForge): Disposer {
           await mount.dispose()
           servers.delete(server)
           if (mount.remote !== undefined) remotes.delete(mount.remote)
+          if (listed !== undefined && toolLists.get(component.id) === listed) toolLists.delete(component.id)
         },
       }
     },

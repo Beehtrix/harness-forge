@@ -26,7 +26,7 @@ describe('plugin discovery', () => {
     writeFileSync(join(claude, 'skills', 'one', 'SKILL.md'), '---\nname: one\ndescription: One\n---\n\nOne.\n')
     const opencode = join(root, 'config', 'opencode')
     mkdirSync(opencode, { recursive: true })
-    writeFileSync(join(opencode, 'opencode.json'), JSON.stringify({ plugin: [] }))
+    writeFileSync(join(opencode, 'opencode.json'), JSON.stringify({ plugin: [], mcp: { docs: { type: 'local', command: ['docs-server'] } } }))
 
     const result = discoverPlugins([root])
     expect(result.plugins.map(plugin => plugin.name).sort()).toEqual(['claude-demo', 'opencode'])

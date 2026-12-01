@@ -7,7 +7,7 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -24,6 +24,9 @@ interface AuthRecord {
   state?: string
   redirectPort?: number
 }
+
+/** The folder of a profile's data root the sign-ins are kept in, one file per server URL. */
+export const MCP_AUTH_DIRECTORY = 'mcp-auth'
 
 const CALLBACK_PATH = '/callback'
 const SIGN_IN_TIMEOUT_MS = 5 * 60_000
@@ -177,6 +180,32 @@ export class McpAuthStore {
     mkdirSync(this.root, { recursive: true })
     writeFileSync(this.file(key), JSON.stringify(record, null, 2))
   }
+}
+
+/**
+ * Delete the sign-in kept for each of `serverUrls` (a plugin that was removed), except for those `inUse` (another
+ * installed plugin's servers, the person's own migrated ones, a project's live ones): the file is per server URL, so
+ * what still uses that server keeps it. A URL that does not parse has no file.
+ * @returns the files deleted.
+ */
+export function forgetSignIns(root: string, serverUrls: Iterable<string>, inUse: Iterable<string>): string[] {
+  const keys = (urls: Iterable<string>): Set<string> => new Set([...urls].flatMap((url) => {
+    try {
+      return [shortKey(url)]
+    } catch {
+      return []
+    }
+  }))
+  const kept = keys(inUse)
+  const deleted: string[] = []
+  for (const key of keys(serverUrls)) {
+    if (kept.has(key)) continue
+    const file = join(root, `${key}.json`)
+    if (!existsSync(file)) continue
+    rmSync(file, { force: true })
+    deleted.push(file)
+  }
+  return deleted
 }
 
 function shortKey(serverUrl: string): string {

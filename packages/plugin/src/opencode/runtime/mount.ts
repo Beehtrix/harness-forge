@@ -14,6 +14,7 @@ import { isRecord } from '../convert.js'
 import { dshService } from '../../dsh/host.js'
 import type { OpenCodeCore } from './core.js'
 import { messageOf } from '../../shared/util.js'
+import { childBaseEnv } from '../../shared/child-env.js'
 import type { OpenCodeServer } from './server.js'
 import type { OpenCodeCommand, OpenCodeMount, PluginHost, ToolExec, ToolRegistry } from './types.js'
 
@@ -48,7 +49,8 @@ export class PluginMounter {
     const ready = new Promise<Record<string, unknown>>((resolve, reject) => { this.core.waiting.set(key, { resolve, reject }) })
     // No auto-install: a plugin uses the dependencies installed beside it, as in OpenCode's plugin cache.
     // A plugin resolves its modules from its own install, as in OpenCode: the DSH process's NODE_PATH does not reach it.
-    const { NODE_PATH: _nodePath, ...inherited } = process.env
+    // Like every process of plugin code it starts from DSH's scrubbed environment (`shared/child-env.ts`).
+    const { NODE_PATH: _nodePath, ...inherited } = childBaseEnv()
     let child: ChildProcess
     try {
       child = spawn(bun, ['--no-install', HOST_SCRIPT], {

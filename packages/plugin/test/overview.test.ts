@@ -18,7 +18,9 @@ function plugin(): ReturnType<typeof scanPlugin>['plugin'] {
   const root = mkdtempSync(join(tmpdir(), 'hf-overview-'))
   roots.push(root)
   const files: Record<string, string> = {
-    '.claude-plugin/plugin.json': JSON.stringify({ name: 'demo', version: '1.2.0', license: 'MIT', statusLine: { type: 'command', command: 'node hud.mjs' } }),
+    '.claude-plugin/plugin.json': JSON.stringify({ name: 'demo', version: '1.2.0', license: 'MIT' }),
+    // Claude Code reads no statusLine from plugin.json; a plugin's status line is the one its installer writes into settings.json.
+    'install.mjs': "// points Claude Code's statusLine at hud.mjs in ~/.claude/settings.json\nexport {}\n",
     'skills/review/SKILL.md': '---\nname: review\ndescription: Review code.\n---\nReview it.\n',
     'hooks/hooks.json': JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node a.mjs' }] }] } }),
     'hud.mjs': '',
@@ -331,6 +333,28 @@ describe('workbench overview', () => {
     expect(off.parts.find(part => part.id === skill.id)).toMatchObject({ state: 'off', reasons: [] })
     expect(off.counts.off).toBe(1)
   })
+  it('says an MCP server with no URL is not possible: Claude Code skips it too, and no adapter fixes it', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hf-overview-nourl-'))
+    roots.push(root)
+    mkdirSync(join(root, '.claude-plugin'), { recursive: true })
+    writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'productivity' }))
+    writeFileSync(join(root, '.mcp.json'), JSON.stringify({ mcpServers: { gmail: { type: 'http', url: '' } } }))
+    const scanned = scanPlugin(root, { source: 'claude-code' }).plugin
+    const part = itemOf(scanned, undefined).parts.find(item => item.name === 'gmail')!
+    expect(part).toMatchObject({ state: 'unsupported', reasons: [{ code: 'no-url', detail: '' }] })
+    expect(part.portGap).toBeUndefined()
+  })
+  it('says an MCP server using options the plugin never declares, or with neither a command nor a URL, is not possible, and asks for no option', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hf-overview-undeclared-'))
+    roots.push(root)
+    mkdirSync(join(root, '.claude-plugin'), { recursive: true })
+    writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'mesh' }))
+    writeFileSync(join(root, '.mcp.json'), JSON.stringify({ mcpServers: { mesh: { command: 'npx', args: ['mesh'], env: { RELAY: '${user_config.relay_url}' } }, '~~crawler': { description: 'Firecrawl', exampleServers: ['firecrawl-mcp'] } } }))
+    const item = itemOf(scanPlugin(root, { source: 'claude-code' }).plugin, undefined)
+    expect(item.parts.find(part => part.name === 'mesh')).toMatchObject({ state: 'unsupported', reasons: [{ code: 'user-config-undeclared', detail: '' }] })
+    expect(item.parts.find(part => part.name === 'crawler')).toMatchObject({ state: 'unsupported', reasons: [{ code: 'unknown-transport', detail: '' }] })
+    expect(item.parts.filter(part => part.state === 'needs-configuration')).toEqual([])
+  })
   it('says why an MCP server is not started in codes, and a ChatGPT sign-in is not something an adapter fixes', () => {
     const root = mkdtempSync(join(tmpdir(), 'hf-overview-mcp-'))
     roots.push(root)
@@ -364,5 +388,69 @@ describe('workbench overview', () => {
       expect((english as Record<string, string>)[key], `${code} in English`).toBeTruthy()
       expect((chinese as Record<string, string>)[key], `${code} in Chinese`).toBeTruthy()
     }
+  })
+})
+
+/**
+ * OpenAI's bundled browser and chrome plugins bring no MCP server: their hooks call `node_repl`, which the ChatGPT app
+ * configures in the person's own `~/.codex/config.toml`. Migrating the plugin alone leaves those hooks without it.
+ */
+describe('hooks that call an MCP server from the person\'s own settings', () => {
+  function codexHome(servers: string): { home: string; settings: ReturnType<typeof scanCodexUserAssets> } {
+    const home = mkdtempSync(join(tmpdir(), 'hf-overview-settings-'))
+    roots.push(home)
+    mkdirSync(join(home, '.codex'), { recursive: true })
+    writeFileSync(join(home, '.codex', 'config.toml'), servers)
+    vi.stubEnv('CODEX_HOME', join(home, '.codex'))
+    try {
+      return { home, settings: scanCodexUserAssets(home) }
+    } finally { vi.unstubAllEnvs() }
+  }
+  function browser(server = 'node_repl') {
+    const root = mkdtempSync(join(tmpdir(), 'hf-overview-browser-'))
+    roots.push(root)
+    mkdirSync(join(root, '.codex-plugin'), { recursive: true })
+    const hook = { type: 'mcp_tool', server, tool: 'turn_ended', input: { session_id: '${session_id}' } }
+    writeFileSync(join(root, '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'browser', license: 'MIT', hooks: { hooks: { Stop: [{ hooks: [hook] }] } } }))
+    return scanPlugin(root, { source: 'codex' }).plugin
+  }
+  const hooksPart = (item: ReturnType<typeof itemOf>) => item.parts.find(part => part.kind === 'hooks')
+
+  it('needs the settings while they are not migrated, saying which server and where it is configured', () => {
+    const { settings } = codexHome('[mcp_servers.node_repl]\ncommand = "node_repl"\n')
+    const item = itemOf(browser(), { outcomes: [] }, [], { plugin: settings })
+    expect(hooksPart(item)).toMatchObject({ state: 'needs-settings', reasons: [{ code: 'needs-own-settings', detail: 'node_repl', settings: { harness: 'codex', file: join(settings!.root, 'config.toml') } }] })
+    expect(item.counts.works).toBe(0)
+  })
+
+  it('works once the settings are migrated with that server on, without migrating the plugin again', () => {
+    const { settings } = codexHome('[mcp_servers.node_repl]\ncommand = "node_repl"\n')
+    expect(hooksPart(itemOf(browser(), { outcomes: [] }, [], { plugin: settings, migrated: {} }))).toMatchObject({ state: 'works' })
+    const server = settings!.components.find(part => part.kind === 'mcp')!
+    expect(hooksPart(itemOf(browser(), { outcomes: [] }, [], { plugin: settings, migrated: { disabled: [server.id] } }))).toMatchObject({ state: 'needs-settings' })
+  })
+
+  it('says so before a run that failed for that reason', () => {
+    const { settings } = codexHome('[mcp_servers.node_repl]\ncommand = "node_repl"\n')
+    const plugin = browser()
+    const hooks = plugin.components.find(part => part.kind === 'hooks')!
+    const failed = { componentId: hooks.id, status: 'failed', level: 'L0', evidence: 'runtime', observations: [{ signal: 'hook:Stop', ok: false, at: new Date().toISOString(), detail: 'MCP server "node_repl" is not a connected server' }] } as ComponentOutcome
+    expect(hooksPart(itemOf(plugin, { outcomes: [failed] }, [], { plugin: settings }))).toMatchObject({ state: 'needs-settings' })
+  })
+
+  it('is a gap no adapter fills when neither the plugin nor the settings provide the server', () => {
+    const { settings } = codexHome('[mcp_servers.other]\ncommand = "other"\n')
+    const part = hooksPart(itemOf(browser(), undefined, [], { plugin: settings }))
+    expect(part).toMatchObject({ state: 'unsupported', reasons: [{ code: 'hook-server-missing', detail: 'node_repl' }] })
+    expect(part?.portGap).toBeUndefined()
+  })
+
+  it('words both reasons in English and Chinese', () => {
+    for (const code of ['needs-own-settings', 'hook-server-missing'] as const) {
+      const key = REASON_LABEL[code]!
+      expect(english[key], code).toMatch(/\{server\}/u)
+      expect(chinese[key], code).toMatch(/\{server\}/u)
+    }
+    expect(english[REASON_LABEL['needs-own-settings']!]).toMatch(/\{harness\}.*\{file\}/u)
   })
 })

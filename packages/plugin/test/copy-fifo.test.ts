@@ -1,6 +1,6 @@
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import type * as Fs from 'node:fs'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -50,13 +50,14 @@ describe('copying a folder on this computer', () => {
     mkdirSync(source)
     writeFileSync(join(source, 'kept.txt'), 'kept')
     writeFileSync(join(source, 'swapped.txt'), 'listed as a file')
-    swap.path = join(source, 'swapped.txt')
+    // The copy lists folders by their real path (macOS's tmpdir is a link to /private/var), so the swap watches that one.
+    swap.path = join(realpathSync(source), 'swapped.txt')
     // Releases a reader that blocked, so a failing copy fails rather than hangs the run.
     helpers.push(spawn('sh', ['-c', `sleep ${String(WRITER_DELAY_MS / 1000)}; exec 3>"$1"`, 'sh', swap.path], { stdio: 'ignore' }))
     const started = Date.now()
     const skipped = copyTree(source, dest)
     expect(Date.now() - started).toBeLessThan(WRITER_DELAY_MS)
-    expect(skipped).toEqual(['swapped.txt'])
+    expect(skipped).toEqual([{ path: 'swapped.txt', reason: 'special' }])
     expect(readdirSync(dest)).toEqual(['kept.txt'])
   }, WRITER_DELAY_MS * 2)
 })

@@ -109,7 +109,7 @@ export function startCommands(ctx: Context, forge: HarnessForge): Disposer {
       const local = component.invocationName ?? component.name
       const foreignName = own ? local : `${plugin.name}:${local}`
       const hooks = component.frontmatter['hooks']
-      const hookTable = hooks === undefined ? undefined : hookSource(component.id, plugin, dataDir, parseHookTable(hooks), 'skill')
+      const hookTable = hooks === undefined ? undefined : hookSource(component.id, plugin, dataDir, parseHookTable(hooks), 'skill', forge.userConfigValues(plugin))
       const projectRoot = projectRootOf(plugin)
       const dispose = commands.register(commandDefinition(component, commandName, {
         pluginRoot: plugin.root,

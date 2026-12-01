@@ -83,6 +83,8 @@ export interface PluginWarning {
   readonly message: string
   readonly componentId?: string
   readonly path?: string
+  /** `info` for a note that is not a problem (a manifest for another harness left alone); absent for a warning. */
+  readonly severity?: 'info'
 }
 
 /** Common fields of every component. */
@@ -92,6 +94,11 @@ export interface ComponentBase {
   readonly kind: ComponentKind
   readonly name: string
   readonly path?: string
+  /**
+   * Where the plugin declares it, when that is a manifest key rather than a file of its own:
+   * `.claude-plugin/plugin.json#mcpServers`. Its file is `path`.
+   */
+  readonly declaredIn?: string
   readonly description?: string
   readonly metadata?: Readonly<Record<string, unknown>>
 }
@@ -171,7 +178,7 @@ export interface McpComponent extends ComponentBase {
 }
 
 /** Why an MCP server is not started, as a code a screen words in the person's language. */
-export type McpNotStartedCode = 'disabled-in-plugin' | 'disabled-in-config' | 'needs-chatgpt-sign-in'
+export type McpNotStartedCode = 'disabled-in-plugin' | 'disabled-in-config' | 'needs-chatgpt-sign-in' | 'no-url' | 'no-command' | 'unknown-transport' | 'user-config-undeclared'
 
 /** One Markdown slash command. */
 export interface CommandComponent extends ComponentBase {
@@ -213,6 +220,11 @@ export interface HookComponent extends ComponentBase {
   readonly handlerTypes: readonly string[]
   /** ES module paths from Claude's `hooks.json#modules`, when present. */
   readonly modules: readonly string[]
+  /**
+   * The MCP servers its `mcp_tool` handlers call, as the hooks write them (`node_repl`, or Claude Code's scoped
+   * `plugin:<plugin>:<server>`); absent when they call none. See `hookServerNeeds` for who provides them.
+   */
+  readonly mcpServers?: readonly string[]
 }
 
 /** One executable plugin component. */
@@ -389,7 +401,7 @@ export interface ComponentOutcome {
   readonly evidence: EvidenceLevel
   readonly message?: string
   /** Why a skipped part was left out, as a code a screen words in the person's language; `message` says it in English. */
-  readonly skippedBy?: 'disabled-in-claude-code'
+  readonly skippedBy?: 'disabled-in-claude-code' | 'needs-configuration'
   /** The latest runtime observation per signal, newest last. */
   readonly observations?: readonly Observation[]
 }

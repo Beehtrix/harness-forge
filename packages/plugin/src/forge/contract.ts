@@ -34,6 +34,7 @@ export type MountKind =
   | 'claude-mod'
   | 'opencode-plugin'
   | 'settings'
+  | 'user-config'
 
 /** The row that mounts each kind, as the workbench names it when that row is off. */
 export const ROW_OF_KIND: Readonly<Record<MountKind, string>> = {
@@ -48,6 +49,7 @@ export const ROW_OF_KIND: Readonly<Record<MountKind, string>> = {
   'claude-mod': 'mods',
   'opencode-plugin': 'opencode',
   'settings': 'harness-forge',
+  'user-config': 'harness-forge',
 }
 
 /**
@@ -69,6 +71,12 @@ export interface MountRequest {
   /** The plugin's writable data directory (`${CLAUDE_PLUGIN_DATA}`). */
   readonly dataDir: string
   readonly scope: MountScope
+  /**
+   * The plugin's `userConfig` values as text by option key (saved, else the declared default): what
+   * `${user_config.KEY}` and `CLAUDE_PLUGIN_OPTION_<KEY>` stand for. Absent for a session's project assets, which
+   * declare none.
+   */
+  readonly userConfig?: Readonly<Record<string, string>>
   /**
    * Command names of this apply, by component id: a command keeps its name
    * across restarts, and names given here are taken.
@@ -181,6 +189,13 @@ export interface McpApi {
    * user's own servers (config.toml, the user `.mcp.json`); the session's own first. Undefined when none is mounted.
    */
   hookServer(pluginId: string, server: string, sessionId?: string): string | undefined
+  /** The URLs of the remote servers mounted now, a project's included: their sign-ins are in use. */
+  remoteUrls(): readonly string[]
+  /**
+   * The tools a mounted server of this component registered, by the server's own names; undefined while that is not
+   * known (not mounted, still waiting for sign-in, or served through the capability catalog, which says only how many).
+   */
+  serverTools(componentId: string): readonly string[] | undefined
 }
 
 /** A tool call as the MCP tool policy reads it. */
@@ -291,6 +306,7 @@ export function mountKindOf(action: PlanAction, component: ForeignComponent): Mo
     case 'report-code':
       if (component.kind === 'other' && component.originalKind === 'codex-notify') return 'codex-notify'
       if (component.kind === 'other' && component.originalKind === 'codex-instructions' && component.path !== undefined) return 'codex-instructions'
+      if (component.kind === 'other' && component.originalKind === 'user-config') return 'user-config'
       if (component.kind === 'other') return { skipped: `${component.originalKind} is not mapped to DSH` }
       if (component.kind === 'code' && component.runtime === 'claude-mod') return 'claude-mod'
       if (component.kind === 'code' && component.runtime === 'opencode-plugin') return 'opencode-plugin'

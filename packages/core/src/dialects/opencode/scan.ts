@@ -10,7 +10,9 @@ import { openCodeConfigFiles, openCodeInventory, pluginEntryOf, type OpenCodeLoc
 import type { PluginIdProblem } from './plugin-id.js'
 import type { UserEnablement } from '../types.js'
 import { childId, kebabCase, pluginId, uniqueName } from '../../naming.js'
+import { layoutContract } from '../layout-contract.js'
 import { fingerprintPlugin } from '../../fingerprint.js'
+import { notStartedBy } from '../codex/mcp-server.js'
 import {
   childDirectories,
   isDirectory,
@@ -181,8 +183,9 @@ export function scanOpenCodeProject(root: string, options: { readonly name?: str
     }
   }
 
-  // MCP servers declared in config.
-  const mcp = isPlainObject(config['mcp']) ? config['mcp'] : isPlainObject(config['mcpServers']) ? config['mcpServers'] : {}
+  // MCP servers declared in config, under the key OpenCode documents (`mcp`; see the layout contract).
+  const mcpKey = layoutContract('opencode').parts.mcpServers?.keys.find(key => isPlainObject(config[key]))
+  const mcp = mcpKey !== undefined && isPlainObject(config[mcpKey]) ? config[mcpKey] : {}
   const usedMcp = new Set<string>()
   for (const [serverName, raw] of Object.entries(mcp)) {
     if (!isPlainObject(raw)) continue
@@ -190,16 +193,23 @@ export function scanOpenCodeProject(root: string, options: { readonly name?: str
     usedMcp.add(nameSafe)
     const type = typeof raw['type'] === 'string' ? raw['type'] : undefined
     const url = typeof raw['url'] === 'string' ? raw['url'] : undefined
-    const command = typeof raw['command'] === 'string' ? raw['command'] : undefined
+    // A local server's `command` is the "Executable followed by its arguments" (https://opencode.ai/docs/mcp-servers/#local);
+    // a string with separate `args` is read too.
+    const argv = Array.isArray(raw['command']) ? raw['command'].filter((arg): arg is string => typeof arg === 'string') : undefined
+    const command = typeof raw['command'] === 'string' ? raw['command'] : argv?.[0]
+    const args = argv !== undefined ? argv.slice(1) : Array.isArray(raw['args']) ? raw['args'].filter((arg): arg is string => typeof arg === 'string') : undefined
+    const transport = type === 'remote' || url !== undefined ? 'streamable-http' : command !== undefined ? 'stdio' : 'unknown'
     const component: McpComponent = {
       id: childId(id, 'mcp', nameSafe),
       kind: 'mcp',
       name: nameSafe,
       declaredName: serverName,
-      transport: type === 'remote' || url !== undefined ? 'streamable-http' : command !== undefined ? 'stdio' : 'unknown',
+      transport,
       ...(command !== undefined ? { command } : {}),
       ...(url !== undefined ? { url } : {}),
-      ...(Array.isArray(raw['args']) ? { args: raw['args'].filter((arg): arg is string => typeof arg === 'string') } : {}),
+      ...(args !== undefined && (argv === undefined || args.length > 0) ? { args } : {}),
+      // As with Claude Code's entries: a remote server without a URL, or one with neither a URL nor a command, never starts.
+      ...(transport === 'unknown' ? { notStarted: notStartedBy('unknown-transport') } : transport === 'streamable-http' && (url ?? '').trim().length === 0 ? { notStarted: notStartedBy('no-url') } : {}),
       ...(isPlainObject(raw['environment']) ? { env: stringMap(raw['environment']) } : {}),
       ...(isPlainObject(raw['headers']) ? { headers: stringMap(raw['headers']) } : {}),
     }

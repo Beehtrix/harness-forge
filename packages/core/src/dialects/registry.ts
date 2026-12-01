@@ -73,7 +73,7 @@ export function isPluginRoot(directory: string, listed: boolean): boolean {
  * read a multi-harness root as one of them. A source no dialect registers is
  * read with the shared plugin scanner under that id.
  */
-export function scanRoot(root: string, source?: SourceId, options: { readonly name?: string } = {}): ForeignPlugin {
+export function scanRoot(root: string, source?: SourceId, options: { readonly name?: string; readonly forgeCopy?: boolean } = {}): ForeignPlugin {
   const dialect = source !== undefined ? dialectOf(source) : detectDialect(root)
   if (dialect !== undefined) return dialect.scan(root, options)
   return scanPlugin(root, { source: source ?? FALLBACK_SOURCE, ...options }).plugin

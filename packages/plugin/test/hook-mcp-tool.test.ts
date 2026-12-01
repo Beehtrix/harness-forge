@@ -46,7 +46,7 @@ interface PluginSpec {
  * through the row's mounter (directly, or into a capability catalog), and the hook of `hookPlugin` resolves its
  * server as the hooks row has the broker resolve it.
  */
-async function serversLab(plugins: readonly PluginSpec[], hookPlugin: string, handler: Record<string, unknown>, catalog: boolean) {
+async function serversLab(plugins: readonly PluginSpec[], hookPlugin: string, handler: Record<string, unknown>, catalog: boolean, settingsServers?: ReadonlyMap<string, string>, turns = 1, event = 'Stop') {
   const root = mkdtempSync(join(tmpdir(), 'harness-forge-hook-servers-'))
   temporary.push(root)
   const calls: Call[] = []
@@ -107,10 +107,15 @@ async function serversLab(plugins: readonly PluginSpec[], hookPlugin: string, ha
   })
   broker.install()
   const pluginId = ids.get(hookPlugin) ?? `codex:${hookPlugin}`
-  broker.add({ componentId: `${pluginId}:hooks`, pluginId, dialect: 'codex', pluginRoot: root, dataDir: root, table: parseHookTable({ hooks: { Stop: [{ hooks: [handler] }] } }), origin: 'plugin' })
+  broker.add({ componentId: `${pluginId}:hooks`, pluginId, dialect: 'codex', pluginRoot: root, dataDir: root, table: parseHookTable({ hooks: { [event]: [{ hooks: [handler] }] } }), origin: 'plugin', ...(settingsServers !== undefined ? { settingsServers } : {}) })
   const stop = async (): Promise<void> => {
-    const agent = { session: Session.create('session-root' as never), options: { provider: 'p', model: 'm' }, inject: () => {}, steer: () => {}, followup: () => {}, cancel: () => {} }
-    await listeners.get('agent/turn-stopping')?.[0]?.({ agent, turn: 1, signal: new AbortController().signal })
+    // A SubagentStop fires as a delegated session's turn ends; its parent is the session the hook names.
+    const created = Session.create((event === 'SubagentStop' ? 'session-child' : 'session-root') as never)
+    const session = event === 'SubagentStop'
+      ? Object.assign(Object.create(created) as typeof created, { header: { ...created.header, delegationDepth: 1, parentSession: 'session-root' } })
+      : created
+    const agent = { session, options: { provider: 'p', model: 'm' }, inject: () => {}, steer: () => {}, followup: () => {}, cancel: () => {} }
+    for (let turn = 1; turn <= turns; turn++) await listeners.get('agent/turn-stopping')?.[0]?.({ agent, turn, signal: new AbortController().signal })
     await broker.drain()
     await forge.dispose()
     await stopMcp()
@@ -162,6 +167,32 @@ describe('Codex mcp_tool hooks', () => {
       expectCalled(lab.calls, mcpServerName('cua-repl'), catalog)
     })
   }
+
+  // OpenAI's bundled browser plugin: its hooks call `node_repl`, which only the person's own config.toml configures.
+  it('skips a server from the person\'s own settings while they are not migrated, recording no fault turn after turn', async () => {
+    const lab = await serversLab([{ name: 'browser', source: 'codex', servers: {} }], 'browser', hook('node_repl'), false, new Map([['node_repl', '/home/x/.codex/config.toml']]), 3)
+    await lab.stop()
+    expect(lab.calls).toEqual([])
+    expect(lab.observations).toEqual([])
+  })
+
+  it('calls that server once the settings are migrated, without anything else changing', async () => {
+    const lab = await serversLab([
+      { name: 'browser', source: 'codex', servers: {} },
+      { name: 'codex-user', source: 'codex', servers: { node_repl: { command: 'node' } }, user: true },
+    ], 'browser', hook('node_repl'), false, new Map([['node_repl', '/home/x/.codex/config.toml']]))
+    await lab.stop()
+    expectCalled(lab.calls, mcpServerName('node-repl'), false)
+  })
+
+  // The browser plugin's SubagentStop hook passes the subagent's id as its session (`"session_id": "${agent_id}"`);
+  // Codex gives SubagentStop an `agent_id`, "Identifier for the subagent" (https://developers.openai.com/codex/hooks).
+  it('fills ${agent_id} at SubagentStop with the subagent\'s id', async () => {
+    const handler = { type: 'mcp_tool', server: 'node_repl', tool: 'turn_ended', input: { hook_event_name: '${hook_event_name}', session_id: '${agent_id}', turn_id: '${turn_id}' } }
+    const lab = await serversLab([{ name: 'browser', source: 'codex', servers: { node_repl: { command: 'node' } } }], 'browser', handler, false, undefined, 1, 'SubagentStop')
+    await lab.stop()
+    expect(lab.calls).toEqual([{ name: publicToolName(mcpServerName('node-repl'), 'turn_ended'), args: { hook_event_name: 'SubagentStop', session_id: 'session-child', turn_id: expect.any(String) } }])
+  })
 
   it('reports a server neither its plugin nor the user declares', async () => {
     const lab = await serversLab([{ name: 'app', source: 'codex', servers: {} }], 'app', hook('cua-repl'), false)

@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability / 报告安全漏洞
+    url: https://github.com/kirkchinese/harness-forge/security/advisories/new
+    about: Report privately, not in a public issue. See SECURITY.md. / 私密报告，不要发公开 issue。见 SECURITY.md。
+  - name: Documentation / 文档
+    url: https://github.com/kirkchinese/harness-forge#documentation
+    about: Quick start, compatibility, porting, architecture and development. / 快速开始、兼容性、移植、架构和开发文档。
+  - name: Contributing guide / 参与开发指南
+    url: https://github.com/kirkchinese/harness-forge/blob/main/CONTRIBUTING.md
+    about: Ways to help and how review works. / 可以从哪里入手，评审怎么进行。

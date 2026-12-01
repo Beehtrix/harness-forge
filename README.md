@@ -13,11 +13,32 @@
   <a href="https://github.com/kirkchinese/harness-forge/actions/workflows/ci.yml"><img src="https://github.com/kirkchinese/harness-forge/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/kirkchinese/harness-forge/actions/workflows/e2e.yml"><img src="https://github.com/kirkchinese/harness-forge/actions/workflows/e2e.yml/badge.svg" alt="E2E"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT"></a>
+  <a href="https://awesome-dsh-plugin.com"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome DSH Plugin"></a>
 </p>
 
 <p align="center">English · <a href="README.zh.md">中文</a></p>
 
 ![Harness Forge in DSH: Discover & migrate lists the Claude Code and Codex plugins found on this computer, each marked as working](packages/plugin/docs/hero.en.webp)
+
+<table align="center">
+  <tr><td colspan="6" align="center"><sub>Brings plugins from</sub></td></tr>
+  <tr>
+    <td colspan="2" align="center"><a href="https://github.com/anthropics/claude-code"><img src="docs/assets/logos/claude-code.svg" width="56" height="56" alt="Claude Code"/><br/><b>Claude Code</b></a></td>
+    <td colspan="2" align="center"><a href="https://github.com/openai/codex"><img src="docs/assets/logos/codex.svg" width="56" height="56" alt="Codex"/><br/><b>Codex</b></a></td>
+    <td colspan="2" align="center"><a href="https://opencode.ai"><img src="docs/assets/logos/opencode.svg" width="56" height="56" alt="OpenCode"/><br/><b>OpenCode</b></a></td>
+  </tr>
+  <tr><td colspan="6" align="center"><sub>Tested in DSH</sub></td></tr>
+  <tr>
+    <td align="center"><a href="https://github.com/anthropics/claude-plugins-official"><img src="docs/assets/logos/claude-code.svg" width="56" height="56" alt="Claude Code official plugins"/><br/><b>Official plugins</b></a><br/><sub>8 Claude Code plugins</sub></td>
+    <td align="center"><a href="https://github.com/obra/superpowers"><img src="docs/assets/logos/superpowers.svg" width="56" height="56" alt="Superpowers"/><br/><b>Superpowers</b></a></td>
+    <td align="center"><a href="https://github.com/blazickjp/arxiv-mcp-server"><img src="docs/assets/logos/arxiv.svg" width="56" height="56" alt="arXiv MCP Server"/><br/><b>arXiv MCP</b></a></td>
+    <td align="center"><a href="https://github.com/ChromeDevTools/chrome-devtools-mcp"><img src="docs/assets/logos/chrome-devtools.svg" width="56" height="56" alt="Chrome DevTools MCP"/><br/><b>Chrome DevTools</b></a></td>
+    <td align="center"><a href="https://github.com/jgraph/drawio-mcp"><img src="docs/assets/logos/drawio.svg" width="56" height="56" alt="draw.io MCP"/><br/><b>draw.io</b></a></td>
+    <td align="center"><a href="https://github.com/openai/plugins/tree/main/plugins/zotero"><img src="docs/assets/logos/zotero.svg" width="56" height="56" alt="Zotero"/><br/><b>Zotero</b></a></td>
+  </tr>
+</table>
+
+<p align="center"><sub>Checked live on 2026-12-01 with the Harness Forge 0.6 candidate: every part works. <a href="docs/user/tested-plugins.md">What was checked, versions, and partial results</a> · Logos and names belong to their owners; showing them is not an endorsement.</sub></p>
 
 ## Why
 
@@ -81,10 +102,10 @@ Every part that cannot fully run is shown in **Gaps** with its reason. The reaso
 - **Output styles** are added to the system prompt. They cannot remove DSH's own coding instructions.
 - **Hook events DSH never raises** do not fire. `PreCompact`, `PostCompact`, `Notification` and `StopFailure` hooks run after the fact and cannot block.
 - **Hook handler types** other than `command`, `http`, `mcp_tool`, `prompt` and `agent` stay inert.
-- **Unmapped plugin parts**: LSP servers, `bin/` executables and install-time `userConfig` options are listed, not run.
+- **Unmapped plugin parts**: LSP servers and `bin/` executables are listed, not run. A plugin's `userConfig` options are asked for in **Configure** and fill `${user_config.KEY}` in its MCP servers, exec-form hooks, and skill and agent text (a sensitive option shows as `[sensitive option KEY]` there, never its value). Command text does not substitute it yet.
 - **Code plugins** use a compatibility layer for their host API. A call outside the supported part of that API fails.
 - **Codex app connectors** are hosted by OpenAI and only work signed in there. Nothing local can stand in for them.
-- An MCP server whose transport cannot be determined is skipped.
+- An MCP server with neither a command nor a URL, or one that uses `${user_config.KEY}` for an option the plugin does not declare, is marked not possible and not started. A `statusLine` in `plugin.json` is noted, not migrated: Claude Code does not read it there.
 
 Details in [compatibility](docs/user/compatibility.md).
 
@@ -127,9 +148,31 @@ Separate, optional DSH plugins. Harness Forge uses them when they are installed:
 
 Migrated hooks, MCP servers and plugin code run with your permissions, as they do in their original harness. Migrate only plugins you trust. Before a plugin from the internet is installed, Harness Forge shows its source, exact commit and parts, and warns about parts that run code. On Windows, hooks run in Git Bash (as in Claude Code); elsewhere in bash.
 
+## Vision
+
+A plugin written for one agent harness should work in DSH as it is, with nothing for its author to change. Four goals lead there:
+
+1. **Write once, use in DSH.** Plugins for Claude Code, Codex, OpenCode and the common formats run in DSH unchanged. *Today: all four are supported, and a part DSH has no equivalent for is listed with the reason.*
+2. **Compatibility you can check.** Each harness's plugin contract is written down as data, with the documentation it comes from, and every plugin of the marketplaces Harness Forge lists is read against it every week, with the results published as a compatibility report. *Today: the check reads about 2,700 plugins each week; its report is a CI artifact for now.*
+3. **Gaps filled together.** Adapters that **Fill with AI** writes for what DSH lacks, such as status lines, are shared and reused, growing into a library anyone can install. *Today: adapters are written and installed locally; sharing them comes next.*
+4. **More harnesses.** Plugins for Gemini CLI, Cursor, GitHub Copilot and Kimi Code, whose manifests real plugins already ship. *Today: not started, and a good place to begin.*
+
+Help with any of these is welcome: see [Contributing](#contributing) and the issues labelled [help wanted](https://github.com/kirkchinese/harness-forge/labels/help%20wanted).
+
+## Contributing
+
+Contributions are welcome, and many don't need much code. The easiest ways in:
+
+- **Report a plugin that doesn't work** in DSH, with what Harness Forge shows for it and the text under **More › Diagnostics**.
+- **Add a plugin or repository to the corpus** in [`sources.json`](scripts/corpus-check/sources.json), so Forge's real code reads it every week.
+- **Write an adapter** for a gap, as its own DSH plugin. See [porting](docs/user/porting.md).
+- **Keep up with new DSH releases.**
+
+Start with [CONTRIBUTING](CONTRIBUTING.md). Report vulnerabilities privately, as [SECURITY](SECURITY.md) describes. Thanks to [HollowMan6](https://github.com/HollowMan6) for DSH 0.2.x support ([#3](https://github.com/kirkchinese/harness-forge/pull/3)).
+
 ## Documentation
 
-[Quick start](docs/user/quickstart.md) · [Compatibility](docs/user/compatibility.md) · [Porting](docs/user/porting.md) · [Architecture](docs/architecture/overview.md) · [Development](docs/contributing/development.md) · [Changelog](CHANGELOG.md)
+[Quick start](docs/user/quickstart.md) · [Compatibility](docs/user/compatibility.md) · [Porting](docs/user/porting.md) · [Architecture](docs/architecture/overview.md) · [Development](docs/contributing/development.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 ## Development
 
@@ -147,7 +190,7 @@ pnpm e2e         # real DSH on PATH, scripted model, in-repo fixtures
 | [`packages/plugin`](packages/plugin) (`@kirkchinese/harness-forge`) | The DSH plugin and its rows |
 | [`packages/testkit`](packages/testkit) | Private end-to-end smoke test |
 
-See [development](docs/contributing/development.md). Issues and pull requests are welcome; for a plugin that does not work, name the plugin and what you expected.
+See [development](docs/contributing/development.md), and [CONTRIBUTING](CONTRIBUTING.md) for how to send a change.
 
 ## License
 

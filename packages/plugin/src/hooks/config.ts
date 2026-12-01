@@ -6,7 +6,8 @@
  * @module @kirkchinese/harness-forge
  */
 import { readFileSync } from 'node:fs'
-import { LEADS_TO_SHARE, leadsToShare, type ForeignPlugin } from '@kirkchinese/harness-forge-core'
+import { LEADS_TO_SHARE, leadsToShare, readHookEventTable, type ForeignPlugin } from '@kirkchinese/harness-forge-core'
+import { effectiveValues, userConfigOptions } from '../shared/user-config.js'
 
 /** Fields every handler type accepts. */
 interface HandlerCommon {
@@ -86,24 +87,13 @@ export function readHookTable(path: string): HookTable {
 }
 
 /**
- * Parse an already-loaded hooks value: `{ hooks: { Event: [...] } }` or the
- * bare `{ Event: [...] }` table (frontmatter form).
+ * Parse an already-loaded hooks value, in every shape core's `readHookEventTable` accepts (the scan reads the same
+ * table, so the events it reports are the ones that run): `{ hooks: { Event: [...] } }` or the bare `{ Event: [...] }`.
  */
 export function parseHookTable(raw: unknown): HookTable {
-  const root = record(raw)
-  const hooks = record(root?.['hooks']) ?? root ?? {}
   const table = new Map<string, HookGroup[]>()
-  for (const [event, value] of Object.entries(hooks)) {
-    if (!Array.isArray(value)) continue
-    const groups: HookGroup[] = []
-    for (const entry of value) {
-      const group = record(entry)
-      if (group === undefined) continue
-      const handlers = Array.isArray(group['hooks']) ? group['hooks'].map(parseHandler) : []
-      const matcher = typeof group['matcher'] === 'string' ? group['matcher'] : undefined
-      groups.push({ ...(matcher !== undefined ? { matcher } : {}), handlers })
-    }
-    if (groups.length > 0) table.set(event, groups)
+  for (const [event, groups] of readHookEventTable(raw).events) {
+    table.set(event, groups.map(group => ({ ...(group.matcher !== undefined ? { matcher: group.matcher } : {}), handlers: group.handlers.map(parseHandler) })))
   }
   return table
 }
@@ -194,8 +184,11 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
-/** A hook source for one plugin's hooks file or one skill's, agent's or command's frontmatter. */
-export function hookSource(componentId: string, plugin: ForeignPlugin, dataDir: string, table: HookTable, origin: 'plugin' | 'settings' | 'skill' | 'agent'): HookConfigSource {
+/**
+ * A hook source for one plugin's hooks file or one skill's, agent's or command's frontmatter. `options`: the
+ * plugin's `userConfig` values (`HarnessForge.userConfigValues`); the declared defaults when not given.
+ */
+export function hookSource(componentId: string, plugin: ForeignPlugin, dataDir: string, table: HookTable, origin: 'plugin' | 'settings' | 'skill' | 'agent', options: Readonly<Record<string, string>> = effectiveValues(userConfigOptions(plugin.manifest), {})): HookConfigSource {
   return {
     componentId,
     pluginId: plugin.id,
@@ -204,19 +197,8 @@ export function hookSource(componentId: string, plugin: ForeignPlugin, dataDir: 
     dataDir,
     table,
     origin,
-    options: userConfigDefaults(plugin.manifest['userConfig']),
+    options,
   }
-}
-
-/** Plugin `userConfig` option values: the declared defaults. */
-function userConfigDefaults(value: unknown): Record<string, string> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
-  const out: Record<string, string> = {}
-  for (const [key, option] of Object.entries(value)) {
-    const fallback = typeof option === 'object' && option !== null ? (option as { default?: unknown }).default : undefined
-    if (fallback !== undefined && fallback !== null) out[key] = typeof fallback === 'string' ? fallback : JSON.stringify(fallback)
-  }
-  return out
 }
 
 /** One hooks configuration with where it comes from: what the hooks row runs. */
@@ -229,4 +211,10 @@ export interface HookConfigSource {
   readonly table: HookTable
   readonly origin?: 'plugin' | 'settings' | 'skill' | 'agent'
   readonly options?: Readonly<Record<string, string>>
+  /**
+   * The MCP servers its `mcp_tool` handlers call that the person's own settings of the harness provide (server → the
+   * file they are configured in): while no such server is connected, those handlers wait for the settings instead of
+   * failing (see `HookEngine.waitsForSettings`).
+   */
+  readonly settingsServers?: ReadonlyMap<string, string>
 }

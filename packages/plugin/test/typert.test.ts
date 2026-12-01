@@ -122,7 +122,7 @@ describe('harnessCompat Remote namespace', () => {
     })
     const service = new Proxy({}, { get: (_target, key) => key === 'then' ? undefined : () => dirty() })
     const remote = remoteOver({
-      install: dirty, uninstall: () => true, setPartEnabled: () => true, keep: dirty,
+      install: dirty, uninstall: () => true, setPartEnabled: () => true, keep: dirty, pluginData: dirty, retryPart: async () => dirty(), pluginConfig: async () => dirty(), configure: async () => dirty(),
       follow: async () => undefined, applying: () => ({ done: 0, total: 2, gone: undefined }),
       remote: service,
       projects: { workspaces: () => [dirty()], setTrust: () => ({ stillLive: [dirty()] }), trust: { list: () => [dirty()], state: () => ({ workspace: '/nowhere', trusted: false, sources: [], gone: undefined }), dismiss: () => undefined } },
@@ -132,7 +132,7 @@ describe('harnessCompat Remote namespace', () => {
     Object.defineProperty(remote, 'workbench', { value: new Proxy({}, { get: () => () => dirty() }) })
     const request: Record<string, unknown> = {
       path: '/p', token: 't', input: 'i', id: 'claude-code:p', name: 'm', pluginId: 'claude-code:p', componentId: 'c', enabled: true,
-      cwd: '/nowhere', trusted: true, dismissed: true, server: 's', source: 'claude-code', session: 's', pane: 'p', generation: 1,
+      cwd: '/nowhere', trusted: true, dismissed: true, server: 's', source: 'claude-code', session: 's', pane: 'p', generation: 1, values: {},
     }
     const answered: string[] = []
     for (const [method, mode, takesRequest] of REMOTE_METHODS) {

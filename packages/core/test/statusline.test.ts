@@ -58,6 +58,19 @@ describe('status lines', () => {
     expect(claudeStatusLineProvider(`node "${join(root, 'hud.mjs')}"`, [], home)).toBeUndefined()
   })
 
+  it('notes a statusLine in plugin.json, which Claude Code does not read, instead of a status-line part (co2-tracker, super-claude-for-sap)', () => {
+    const root = tempDir('hf-manifest-statusline-')
+    mkdirSync(join(root, '.claude-plugin'), { recursive: true })
+    writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'claude-carbon', statusLine: { type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/statusline.js' } }))
+    const plugin = scanPlugin(root, { source: 'claude-code' }).plugin
+    expect(plugin.components.filter(component => component.kind === 'ui')).toEqual([])
+    expect(plugin.warnings.find(warning => warning.code === 'statusline-not-read')).toMatchObject({
+      severity: 'info',
+      path: '.claude-plugin/plugin.json',
+      message: 'statusLine in plugin.json is not read by Claude Code; a status line comes from your own settings',
+    })
+  })
+
   it('does not take a plugin that never writes settings for a status line', () => {
     const root = tempDir('hf-plain-')
     mkdirSync(join(root, '.claude-plugin'), { recursive: true })

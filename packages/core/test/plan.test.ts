@@ -12,8 +12,9 @@ const temporary: string[] = []
 function fixture(): string {
   const root = mkdtempSync(join(tmpdir(), 'harness-forge-plan-'))
   temporary.push(root)
-  writeFileSync(join(root, 'plugin.json'), JSON.stringify({
-    $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+  // Hooks and output styles are Claude Code parts: a portable package has only skills/ and mcp.json.
+  mkdirSync(join(root, '.claude-plugin'), { recursive: true })
+  writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({
     name: 'plan-demo',
     version: '1.0.0',
   }), 'utf8')
@@ -27,7 +28,7 @@ function fixture(): string {
   writeFileSync(join(root, 'hooks', 'mod.js'), 'export function register() {}\n', 'utf8')
   mkdirSync(join(root, 'output-styles'), { recursive: true })
   writeFileSync(join(root, 'output-styles', 'compact.md'), 'Compact style\n', 'utf8')
-  writeFileSync(join(root, 'mcp.json'), JSON.stringify({
+  writeFileSync(join(root, '.mcp.json'), JSON.stringify({
     mcpServers: {
       remote: { type: 'sse', url: 'https://example.invalid/sse' },
       mystery: { description: 'no transport fields' },
@@ -111,7 +112,7 @@ describe('planner', () => {
     const root = fixture()
     const first = scanPlugin(root, { source: 'agent-plugins' }).plugin
     const firstFingerprint = fingerprintPlugin(first)
-    writeFileSync(join(root, 'mcp.json'), JSON.stringify({
+    writeFileSync(join(root, '.mcp.json'), JSON.stringify({
       mcpServers: { remote: { type: 'sse', url: 'https://example.invalid/other' } },
     }), 'utf8')
     const second = scanPlugin(root, { source: 'agent-plugins' }).plugin

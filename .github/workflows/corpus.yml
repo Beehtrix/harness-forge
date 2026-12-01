@@ -1,0 +1,37 @@
+name: corpus
+
+# The real plugin corpus check (scripts/corpus-check.mjs): reads the plugins of Forge's default marketplaces and a few
+# multi-harness repositories and reports the invariants they break. Static checks only: no plugin's code or server is
+# started here. It reports; it never runs on, nor blocks, a pull request.
+on:
+  workflow_dispatch:
+  schedule:
+    # Mondays, 03:17 UTC.
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11.21.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: node scripts/corpus-check.mjs --cache "$RUNNER_TEMP/corpus" --out "$RUNNER_TEMP/corpus-report"
+      - run: cat "$RUNNER_TEMP/corpus-report/corpus-report.md" >> "$GITHUB_STEP_SUMMARY"
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corpus-report
+          path: ${{ runner.temp }}/corpus-report

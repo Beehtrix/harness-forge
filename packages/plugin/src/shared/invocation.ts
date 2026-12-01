@@ -24,6 +24,7 @@ import { appendNotice } from '../hooks/notice.js'
 import { dshService } from '../dsh/host.js'
 import { startActivation } from '../dsh/subagents.js'
 import { selectRoute } from '../dsh/model-route.js'
+import { expandField, partContract } from './plugin-environment.js'
 
 /** Where a skill or command lives, for the variables its rules may name. */
 export interface InvocationPlaces {
@@ -73,16 +74,9 @@ export function directivesOf(frontmatter: Readonly<Record<string, unknown>>): Di
   }
 }
 
-/** Expand the path variables a rule may name. */
+/** Expand the path variables a rule may name (`plugin-environment.ts`, `invocation-rule`), with forward slashes; another stays as written. */
 export function expandRule(rule: string, places: InvocationPlaces & { readonly projectDir: string }): string {
-  const posix = (path: string | undefined): string | undefined => path?.replace(/\\/gu, '/')
-  return rule.replace(/\$\{(CLAUDE_SKILL_DIR|CLAUDE_PROJECT_DIR|CLAUDE_PLUGIN_ROOT|CLAUDE_PLUGIN_DATA)\}/gu, (match, name: string) => {
-    const value = name === 'CLAUDE_SKILL_DIR' ? posix(places.skillDir)
-      : name === 'CLAUDE_PROJECT_DIR' ? posix(places.projectDir)
-        : name === 'CLAUDE_PLUGIN_ROOT' ? posix(places.pluginRoot)
-          : posix(places.dataDir)
-    return value ?? match
-  })
+  return expandField(rule, partContract('claude-code', 'invocation-rule'), places, {}, 'forward')
 }
 
 /** The grants and overrides of one session's current turn. */

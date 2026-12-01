@@ -12,6 +12,7 @@ import {
   detectSource,
   dialectOf,
   HarnessError,
+  type ComponentOutcome,
   type ForeignPlugin,
   type Observation,
   type Plan,
@@ -20,7 +21,8 @@ import {
 import { createForeignShell, type ForeignShell } from '../hooks/shell.js'
 import { Invocations } from '../shared/invocation.js'
 import { sessionDirectory } from '../dsh/host.js'
-import type { InstalledPluginRecord } from './state.js'
+import { receiptsDirectory, type InstalledPluginRecord } from './state.js'
+import { retireReceipts } from './receipts.js'
 import { loggerOf, messageOf } from '../shared/util.js'
 import type { Disposer, MountKind, Mounter, RowApis } from './contract.js'
 import { Ledger, type ApplyProgress, type ApplyResult, type InstallReport } from './ledger.js'
@@ -29,6 +31,15 @@ import { WorkspaceTrust } from './trust.js'
 import { ImportedSettings } from './settings.js'
 import { RemotePlugins } from './remote/service.js'
 import type { FetchDeps, FetchLimits } from './remote/fetch.js'
+import { ownSettingsOf, type OwnSettings } from './hook-dependency.js'
+import { pluginDataDir, pluginDataSize, removePluginData } from '../shared/plugin-environment.js'
+import { UserConfigStore, type CredentialRecords } from './user-config-store.js'
+import { contentReferences, effectiveValues, ownValue, partOptions, unsetRequired, userConfigOptions, validateUserConfig, type UserConfigInput, type UserConfigOption, type UserConfigValue } from '../shared/user-config.js'
+import { needsConfiguration } from './ledger.js'
+import { forgetSensitiveDefaults, redactSecrets } from '../shared/secret-values.js'
+import { startProbes } from '../mcp/startup.js'
+import { forgetSignIns, MCP_AUTH_DIRECTORY } from '../mcp/auth.js'
+import { mcpVariablesOf, remoteServerUrl } from '../mcp/mount.js'
 
 export type { AgentReport, ApplyResult, HookReport, InstallReport, McpReport } from './ledger.js'
 
@@ -62,6 +73,8 @@ export class HarnessForge {
   readonly ledger: Ledger
   /** Plugins fetched from the network into `<dataRoot>/remote`. */
   readonly remote: RemotePlugins
+  /** The `userConfig` values people gave their plugins (see `user-config-store.ts`). */
+  readonly userConfig: UserConfigStore
   private readonly apis = new Map<keyof RowApis, unknown>()
   private readonly watchers = new Map<keyof RowApis, Set<{ use: (api: never) => Disposer | void; release?: Disposer | void }>>()
   private readonly recentFaults: RowFault[] = []
@@ -73,7 +86,7 @@ export class HarnessForge {
    */
   /** `remote`: what plugins from the network are fetched with (tests replace git, npm, fetch and the resolver). */
   constructor(readonly ctx: Context, readonly statePath: string, readonly dataRoot: string, options: { readonly remote?: { readonly deps?: FetchDeps; readonly limits?: FetchLimits } } = {}) {
-    this.shell = createForeignShell(process.env, dataRoot, (path) => {
+    this.shell = createForeignShell(dataRoot, (path) => {
       const message = `could not remove the hook input file ${path}`
       loggerOf(ctx)?.warn?.(`harness-forge: ${message}`)
       this.fault('hooks', new Error(message))
@@ -81,6 +94,8 @@ export class HarnessForge {
     this.invocations = new Invocations(ctx, name => this.lookup('agents')?.presetOf(name), (agent, signal) => sessionDirectory(ctx, agent, signal))
     this.settings = new ImportedSettings(sessionId => this.invocations.rules(sessionId))
     this.ledger = new Ledger(ctx, statePath, dataRoot, error => this.fault('ledger', error))
+    this.userConfig = new UserConfigStore(join(dataRoot, 'user-config'), () => (typeof ctx.get === 'function' ? ctx.get('credentials') as CredentialRecords | undefined : undefined))
+    this.ledger.userConfig = this.userConfig
     this.projects = new ProjectAssets(this.ledger, dataRoot, new WorkspaceTrust(statePath), error => this.fault('projects', error))
     this.remote = new RemotePlugins(join(dataRoot, 'remote'), {
       scan: (root, source, replacing) => {
@@ -97,7 +112,9 @@ export class HarnessForge {
       },
       reroot: (pluginId, root, source) => this.ledger.exclusive(() => this.ledger.rerootNow(pluginId, root, source)),
       installed: pluginId => this.ledger.live.has(pluginId),
+      ownSettings: source => this.ownSettings(source),
     }, options.remote?.deps, options.remote?.limits)
+    this.ledger.forgeCopy = root => this.remote.holds(root)
     this.ledger.registerMounter('settings', {
       mount: async ({ component, scope }) => {
         if (component.kind !== 'settings') throw new HarnessError('component-failed', `action expects settings: ${component.id}`)
@@ -108,6 +125,87 @@ export class HarnessForge {
         }
       },
     })
+    // The plugin's options themselves: set up once every required one has a value. Nothing is live, so each apply
+    // says again how they stand.
+    this.ledger.registerMounter('user-config', {
+      mount: async ({ component, plugin }) => {
+        const declared = userConfigOptions(plugin.manifest)
+        const unset = unsetRequired(declared, this.userConfig.saved(plugin.id))
+        if (unset.length > 0) return { outcome: needsConfiguration(component.id, unset) }
+        return { outcome: { componentId: component.id, status: 'mounted', level: 'L1b', evidence: 'source', message: `${declared.length} option(s), asked for in the workbench` } }
+      },
+    })
+  }
+
+  /** The `userConfig` values a plugin's parts get now: saved (sensitive ones once read), else the declared default. */
+  userConfigValues(plugin: Pick<ForeignPlugin, 'id' | 'manifest'>): Record<string, string> {
+    return effectiveValues(userConfigOptions(plugin.manifest), this.userConfig.saved(plugin.id))
+  }
+
+  /** The scanned plugin of an installed id. */
+  private installedPlugin(id: string): ForeignPlugin {
+    const record = this.ledger.live.get(id)?.record
+    if (record === undefined) throw new HarnessError('not-installed', `no installed plugin ${id}`)
+    return this.ledger.scan(record.root, record.source)
+  }
+
+  /**
+   * A plugin's options as the Configure form shows them: each declared option with whether it has a value, and the
+   * value of a non-sensitive one. A sensitive value never leaves the Host ("never the text of a sensitive one", as
+   * `claude plugin configure --json` puts it), nor does its manifest default: a sensitive option says only whether it
+   * has a value (`set`) and a default (`hasDefault`).
+   */
+  async pluginConfig(id: string): Promise<{ readonly options: ReadonlyArray<UserConfigOption & { readonly set: boolean; readonly value?: UserConfigValue; readonly hasDefault?: boolean }>; readonly unset: readonly string[] }> {
+    const plugin = this.installedPlugin(id)
+    await this.userConfig.ensure(id)
+    const declared = userConfigOptions(plugin.manifest)
+    // Each value as the declaration reads it: a sensitive option's from the secret store, any other's from the options file.
+    // A value in the store the declaration does not name (an update not applied yet) counts as unset and is never shown.
+    const saved = this.userConfig.savedAs(id, new Set(declared.filter(option => option.sensitive).map(option => option.key)))
+    return {
+      options: declared.map(option => {
+        if (option.sensitive) {
+          const { default: fallback, ...shown } = option
+          return { ...shown, set: this.userConfig.hasSecret(id, option.key), hasDefault: fallback !== undefined }
+        }
+        const value = ownValue(saved, option.key)
+        return { ...option, set: value !== undefined, ...(value !== undefined ? { value } : {}) }
+      }),
+      unset: unsetRequired(declared, saved),
+    }
+  }
+
+  /**
+   * Save values for an installed plugin's options, then mount the parts that use them again so they start with the
+   * new values (the path Retry and startup take). Every value is checked first; one refused saves nothing.
+   * @returns the keys saved or cleared, and the options still required and unset.
+   */
+  configure(id: string, input: UserConfigInput): Promise<{ readonly saved: readonly string[]; readonly unset: readonly string[] }> {
+    return this.ledger.exclusive(async () => {
+      const plugin = this.installedPlugin(id)
+      const declared = userConfigOptions(plugin.manifest)
+      const { set, clear } = validateUserConfig(declared, input)
+      await this.userConfig.save(id, set, clear, new Set(declared.filter(option => option.sensitive).map(option => option.key)))
+      const changed = new Set([...Object.keys(set), ...clear])
+      // The parts that use a changed option (skills and agents show it in their text), every hooks part (its processes get every option as
+      // `CLAUDE_PLUGIN_OPTION_<KEY>`), and the options' own part.
+      const affected = new Set(plugin.components.filter(component =>
+        component.kind === 'hooks'
+        || contentReferences(component).some(key => changed.has(key))
+        || (component.kind === 'other' && component.originalKind === 'user-config')
+        || (component.kind === 'code' && component.runtime === 'claude-mod')
+        || partOptions(plugin, component, declared).keys.some(key => changed.has(key))).map(component => component.id))
+      await this.ledger.remountNow(id, affected)
+      return { saved: [...changed], unset: unsetRequired(declared, this.userConfig.savedAs(id, new Set(declared.filter(option => option.sensitive).map(option => option.key)))) }
+    })
+  }
+
+  /**
+   * The person's own settings of a harness as they are now, and whether they are migrated (with the parts switched
+   * off there): what decides whether the hooks of its plugins find the MCP servers they call from those settings.
+   */
+  ownSettings(source: string): OwnSettings {
+    return ownSettingsOf(source, id => this.ledger.live.get(id)?.record)
   }
 
   /** A session's working directory, as hooks and commands see it. */
@@ -182,7 +280,7 @@ export class HarnessForge {
 
   /** Record a row's failure (a listener that threw, a part that did not start) for the workbench. */
   fault(row: string, error: unknown): void {
-    this.recentFaults.push({ row, at: new Date().toISOString(), message: messageOf(error) })
+    this.recentFaults.push({ row, at: new Date().toISOString(), message: redactSecrets(messageOf(error)) })
     if (this.recentFaults.length > MAX_FAULTS) this.recentFaults.splice(0, this.recentFaults.length - MAX_FAULTS)
   }
 
@@ -271,11 +369,53 @@ export class HarnessForge {
     return this.ledger.exclusive(() => this.ledger.setEnabledNow(pluginId, componentId, enabled))
   }
 
-  /** Remove one installation and every registration it owns. */
-  uninstall(id: string): Promise<boolean> {
+  /**
+   * Remove one installation and every registration it owns. Its data directory goes too, as Claude Code deletes a
+   * plugin's `${CLAUDE_PLUGIN_DATA}` on uninstall, unless `keepData`; its `userConfig` values always go. An update or
+   * a harness move keeps the plugin's id, so neither reaches here and both stay.
+   */
+  uninstall(id: string, options: { readonly keepData?: boolean } = {}): Promise<boolean> {
     return this.ledger.exclusive(async () => {
+      // Its servers' URLs as they mounted, read while its options still give them.
+      let signedIn: string[] | undefined
+      try {
+        signedIn = this.remoteServerUrls(id)
+      } catch (error: unknown) {
+        this.fault('mcp', error)
+      }
       if (!await this.ledger.teardown(id)) return false
       this.ledger.persist()
+      // Its MCP sign-ins go too, as Claude Code's uninstall deletes "the plugin's stored options and secrets"; one kept
+      // per server URL stays while what is still installed, or a project's live server, uses that server.
+      try {
+        if (signedIn !== undefined && signedIn.length > 0) {
+          const inUse = [...this.ledger.live.keys()].map(other => this.remoteServerUrls(other))
+          if (!inUse.includes(undefined)) forgetSignIns(join(this.dataRoot, MCP_AUTH_DIRECTORY), signedIn, [...inUse.flatMap(urls => urls ?? []), ...this.lookup('mcp')?.remoteUrls() ?? []])
+        }
+      } catch (error: unknown) {
+        this.fault('mcp', error)
+      }
+      // Its receipts read as what they are: nothing of it is live, and undo answers none of them.
+      try {
+        retireReceipts(id, receiptsDirectory(this.statePath))
+      } catch (error: unknown) {
+        this.fault('ledger', error)
+      }
+      // Its options and secrets go whatever `keepData` says, as Claude Code's uninstall deletes them.
+      try {
+        await this.userConfig.remove(id)
+      } catch (error: unknown) {
+        this.fault('ledger', error)
+      }
+      forgetSensitiveDefaults(id)
+      if (options.keepData !== true) {
+        // A failure there leaves the removal done.
+        try {
+          removePluginData(pluginDataDir(this.dataRoot, id))
+        } catch (error: unknown) {
+          this.fault('ledger', error)
+        }
+      }
       // A plugin fetched from the network takes its files with it; a failure there leaves the removal done.
       try {
         this.remote.released(id)
@@ -284,6 +424,50 @@ export class HarnessForge {
       }
       return true
     })
+  }
+
+  /**
+   * The URLs an installed plugin's remote MCP servers connect to, as declared and as mounted (expanded with its options
+   * and environment): what their sign-ins are kept under. Both what a fresh scan finds and what the ledger recorded at
+   * install count. Undefined when which servers it uses is not known: it no longer scans, the scan finds fewer MCP
+   * servers than the ledger recorded (its folder moved, its MCP config no longer reads), or a remote server's URL is
+   * unknown. A sign-in file is deleted only when that is proven, so unknown keeps it.
+   */
+  private remoteServerUrls(id: string): string[] | undefined {
+    const record = this.ledger.live.get(id)?.record
+    if (record === undefined) return []
+    const recorded = record.components.filter(component => component.kind === 'mcp')
+    let plugin: ForeignPlugin
+    try {
+      plugin = this.ledger.scan(record.root, record.source)
+    } catch {
+      return recorded.length > 0 ? undefined : []
+    }
+    const fresh = plugin.components.filter(component => component.kind === 'mcp')
+    if (fresh.length < recorded.length) return undefined
+    if (fresh.some(component => (component.transport === 'streamable-http' || component.transport === 'sse') && component.url === undefined)) return undefined
+    const vars = mcpVariablesOf(plugin, pluginDataDir(this.dataRoot, plugin.id), this.settings.env(), this.userConfigValues(plugin))
+    const declared = [
+      ...fresh.flatMap(component => component.transport !== 'stdio' && component.url !== undefined ? [component.url] : []),
+      ...recorded.flatMap(component => component.url !== undefined ? [component.url] : []),
+    ]
+    return [...new Set(declared.flatMap(url => [url, remoteServerUrl({ url }, vars)]))]
+  }
+
+  /** An installed plugin's data directory: where it is, whether it exists, and its size (see `pluginDataSize`). */
+  pluginData(id: string): { readonly path: string; readonly exists: boolean; readonly bytes: number; readonly partial: boolean } {
+    const path = pluginDataDir(this.dataRoot, id)
+    return { path, ...pluginDataSize(path) }
+  }
+
+  /**
+   * Mount a part that failed to mount again, the way it mounted at startup: its row, its switch and the workspace's
+   * trust decide as they did. Returns its outcome after.
+   */
+  retryPart(pluginId: string, componentId: string): Promise<ComponentOutcome | undefined> {
+    // The person asked for this start: a stdio server that fails again may be started once more on its own to tell why.
+    startProbes.forget(componentId)
+    return this.ledger.exclusive(() => this.ledger.retryNow(pluginId, componentId))
   }
 
   /** Keep a plugin its harness no longer runs as the person's own copy: it mounts again and follows no harness. */
@@ -316,6 +500,7 @@ export class HarnessForge {
     const ledger = this.ledger
     if (ledger.disposed) return
     ledger.disposed = true
+    ledger.cancelPrune()
     await ledger.queue.catch(() => undefined)
     if (ledger.persistTimer !== undefined) {
       clearTimeout(ledger.persistTimer)

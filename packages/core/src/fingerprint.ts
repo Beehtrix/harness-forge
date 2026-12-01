@@ -13,10 +13,17 @@ import { LEADS_TO_SHARE, leadsToShare } from './paths.js'
 
 const MAX_HASH_BYTES = 8 * 1024 * 1024
 
+/**
+ * The content digest of a plugin with no files: none. A hash of empty input would be the same for every such folder,
+ * and read as if it were the identity of a plugin's files.
+ */
+export const NO_CONTENT_DIGEST = ''
+
 /** Compute a deterministic fingerprint for the plugin's manifest and files. */
 export function fingerprintPlugin(plugin: ForeignPlugin): SourceFingerprint {
   const manifestDigest = sha256(JSON.stringify(plugin.manifest))
   const files = componentFiles(plugin.components, plugin.root)
+  if (files.length === 0) return fingerprintOf(plugin, manifestDigest, NO_CONTENT_DIGEST)
   const hash = createHash('sha256')
   for (const path of files) {
     const relativePath = relative(plugin.root, path).replace(/\\/gu, '/')
@@ -33,7 +40,10 @@ export function fingerprintPlugin(plugin: ForeignPlugin): SourceFingerprint {
     }
     hash.update('\0')
   }
-  const contentDigest = hash.digest('hex')
+  return fingerprintOf(plugin, manifestDigest, hash.digest('hex'))
+}
+
+function fingerprintOf(plugin: ForeignPlugin, manifestDigest: string, contentDigest: string): SourceFingerprint {
   const digest = sha256(`${manifestDigest}:${contentDigest}:${plugin.version ?? ''}`)
   const manifestStat = safeStat(plugin.ref.manifestPath)
   return {

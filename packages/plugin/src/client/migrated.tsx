@@ -7,9 +7,34 @@
 import { useState } from 'react'
 import { call } from './typert.js'
 import { usePath } from './paths.js'
+import { ConfigureForm } from './configure.js'
 import { Chevron, fill, harnessName, isGap, itemName, kindLabel, messageOf, Notice, Reasons, ROW_TITLE, sessionStartNote, StateLabel, type Item, type Key, type Part, type TFn, type Workspace } from './shared.js'
 
-function PartRow({ item, part, t, onToggle, busy }: { item: Item; part: Part; t: TFn; onToggle: (item: Item, part: Part, enabled: boolean) => void; busy: boolean }): JSX.Element {
+/** Whether a part failed to start, so Retry mounts it again without restarting DSH. */
+export function canRetry(part: Pick<Part, 'state' | 'reasons'>): boolean {
+  return part.state === 'failed' && part.reasons.some(reason => reason.code === 'setup-failed')
+}
+
+/**
+ * A data directory's size for the Remove dialog: whole kilobytes below a megabyte (any byte rounds up to one), else
+ * megabytes to one decimal; nothing is "empty", never a kilobyte.
+ */
+export function dataSize(bytes: number, partial: boolean, t: TFn): string {
+  if (bytes === 0 && !partial) return t('sizeEmpty')
+  const size = bytes < 1024 * 1024 ? fill(t('sizeKb'), { n: bytes === 0 ? 0 : Math.max(1, Math.ceil(bytes / 1024)) }) : fill(t('sizeMb'), { n: (bytes / (1024 * 1024)).toFixed(1) })
+  return partial ? fill(t('sizeMore'), { size }) : size
+}
+
+/**
+ * The Remove dialog's option to delete the plugin's data, as `pluginData` answers: none for a folder that is missing
+ * or holds nothing, which the removal deletes anyway.
+ */
+export function dataOption(data: PluginData | undefined, t: TFn): string | undefined {
+  if (data?.exists !== true || (data.bytes === 0 && !data.partial)) return undefined
+  return fill(t('removeDeleteData'), { size: dataSize(data.bytes, data.partial, t) })
+}
+
+function PartRow({ item, part, t, onToggle, onRetry, busy }: { item: Item; part: Part; t: TFn; onToggle: (item: Item, part: Part, enabled: boolean) => void; onRetry: (item: Item, part: Part) => void; busy: boolean }): JSX.Element {
   const on = part.state !== 'off'
   const row = part.reasons.find(reason => reason.code === 'row-off')?.detail
   const rowTitle = row !== undefined && ROW_TITLE[row] !== undefined ? t(ROW_TITLE[row]) : row
@@ -37,6 +62,7 @@ function PartRow({ item, part, t, onToggle, busy }: { item: Item; part: Part; t:
             )
             : <Reasons part={part} t={t} />}
       </div>
+      {canRetry(part) && item.detached === undefined ? <button className="hf-btn" disabled={busy} onClick={() => { onRetry(item, part) }}>{t('retry')}</button> : null}
       {part.state === 'off' || part.state === 'inactive' ? null : <StateLabel state={part.state} t={t} />}
     </div>
   )
@@ -70,20 +96,41 @@ function Detached({ item, t, onKeep, onRemove, busy }: { item: Item; t: TFn; onK
   )
 }
 
-function PluginRow({ item, t, onToggle, onRemove, onKeep, busy }: {
+/** An installed plugin's data directory, as `pluginData` answers. */
+interface PluginData {
+  readonly exists: boolean
+  readonly bytes: number
+  readonly partial: boolean
+}
+
+function PluginRow({ item, t, onToggle, onRetry, onRemove, onKeep, onConfigured, busy }: {
   item: Item
   t: TFn
+  onConfigured: (item: Item, unset: readonly string[]) => void
   onToggle: (item: Item, part: Part, enabled: boolean) => void
-  onRemove: (item: Item) => void
+  onRetry: (item: Item, part: Part) => void
+  onRemove: (item: Item, keepData: boolean) => void
   onKeep: (item: Item) => void
   busy: boolean
 }): JSX.Element {
   const [open, setOpen] = useState(false)
-  const [confirming, setConfirming] = useState(false)
+  const [confirming, setConfirmingState] = useState(false)
+  const [data, setData] = useState<PluginData | undefined>(undefined)
+  const [deleteData, setDeleteData] = useState(true)
+  const [configuring, setConfiguring] = useState(false)
+  // Opening the dialog reads the data directory's size; its option starts checked, as Claude Code deletes the data.
+  const setConfirming = (value: boolean): void => {
+    setConfirmingState(value)
+    if (!value) return
+    setDeleteData(true)
+    setData(undefined)
+    void call<PluginData>('pluginData', { id: item.id }).then(setData, () => { setData(undefined) })
+  }
   const shown = usePath()
-  const attention = item.parts.filter(part => isGap(part) || part.state === 'inactive').length
+  const attention = item.parts.filter(part => isGap(part) || part.state === 'inactive' || part.state === 'needs-settings' || part.state === 'needs-configuration').length
   const updated = item.updated
   const startNote = sessionStartNote([item], t)
+  const option = dataOption(data, t)
   return (
     <li className="hf-item" data-open={open}>
       <div className="hf-item-head">
@@ -100,27 +147,49 @@ function PluginRow({ item, t, onToggle, onRemove, onKeep, busy }: {
           <span className="hf-dot" style={{ background: attention === 0 && item.detached === undefined ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-state-warn-primary)' }} />
           {item.detached !== undefined ? t('detachedLabel') : attention === 0 ? t('ready') : fill(t('attention'), { n: attention })}
         </span>
+        {item.config !== undefined && item.detached === undefined ? <button className="hf-btn" disabled={busy} onClick={() => { setConfiguring(value => !value) }}>{t('configure')}</button> : null}
         <button className="hf-btn hf-btn-danger" disabled={busy} onClick={() => { setConfirming(true) }}>{t('remove')}</button>
       </div>
+      {configuring ? <ConfigureForm pluginId={item.id} name={itemName(item, t)} t={t} onClose={() => { setConfiguring(false) }} onSaved={(unset) => { setConfiguring(false); onConfigured(item, unset) }} /> : null}
       <Detached item={item} t={t} onKeep={onKeep} onRemove={() => { setConfirming(true) }} busy={busy} />
       {confirming ? (
         <div style={{ padding: '0 8px 10px 34px' }}>
           <div className="hf-notice hf-notice-row" style={{ marginTop: 0 }}>
-            <span>{fill(t(item.fetched === true ? 'removeConfirmFetched' : 'removeConfirm'), { name: itemName(item, t) })}</span>
+            <span>
+              {fill(t(item.fetched === true ? 'removeConfirmFetched' : 'removeConfirm'), { name: itemName(item, t) })}
+              {option !== undefined ? (
+                <label style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6 }} title={t('removeDeleteDataHint')}>
+                  <input type="checkbox" checked={deleteData} onChange={(event) => { setDeleteData(event.target.checked) }} />
+                  {option}
+                </label>
+              ) : null}
+            </span>
             <span style={{ display: 'flex', gap: 8 }}>
               <button className="hf-btn" onClick={() => { setConfirming(false) }}>{t('cancel')}</button>
-              <button className="hf-btn hf-btn-danger" disabled={busy} onClick={() => { setConfirming(false); onRemove(item) }}>{t('remove')}</button>
+              <button className="hf-btn hf-btn-danger" disabled={busy} onClick={() => { setConfirming(false); onRemove(item, option !== undefined && !deleteData) }}>{t('remove')}</button>
             </span>
           </div>
         </div>
       ) : null}
       {open ? (
         <div className="hf-parts">
-          {item.parts.map(part => <PartRow key={part.id} item={item} part={part} t={t} onToggle={onToggle} busy={busy} />)}
+          {item.parts.map(part => <PartRow key={part.id} item={item} part={part} t={t} onToggle={onToggle} onRetry={onRetry} busy={busy} />)}
         </div>
       ) : null}
     </li>
   )
+}
+
+/** What `retryPart` answers: the part's outcome after. */
+export interface RetryResult {
+  readonly outcome: { readonly status: string; readonly message?: string } | null
+}
+
+/** What a retry tells the person: started, or why it still does not. */
+export function retryMessage(result: RetryResult, name: string, t: TFn): string {
+  return result.outcome?.status === 'failed'
+    ? fill(t('retryFailed'), { name, reason: result.outcome.message ?? '' })
+    : fill(t('retryWorked'), { name })
 }
 
 function SignIns({ t, waiting }: { t: TFn; waiting: readonly string[] }): JSX.Element | null {
@@ -227,11 +296,20 @@ export function MigratedScreen({ t, items, signInWaiting, reload }: { t: TFn; it
     })
   }
 
-  const remove = (item: Item): void => {
+  const remove = (item: Item, keepData: boolean): void => {
     void run(async () => {
-      await call('removePlugin', { id: item.id })
-      return fill(t('removed'), { name: itemName(item, t) })
+      await call('removePlugin', { id: item.id, keepData })
+      return fill(t(keepData ? 'removedKeptData' : 'removed'), { name: itemName(item, t) })
     })
+  }
+
+  // Saving has already mounted the parts again: what is left is to say so and show the new states.
+  const configured = (item: Item, unset: readonly string[]): void => {
+    void run(async () => fill(t(unset.length > 0 ? 'configureStillUnset' : 'configureSaved'), { name: itemName(item, t), keys: unset.join(', ') }))
+  }
+
+  const retry = (item: Item, part: Part): void => {
+    void run(async () => retryMessage(await call<RetryResult>('retryPart', { pluginId: item.id, componentId: part.id }), part.name, t))
   }
 
   return (
@@ -245,7 +323,7 @@ export function MigratedScreen({ t, items, signInWaiting, reload }: { t: TFn; it
         ? <div className="hf-empty">{t('migratedEmpty')}</div>
         : (
           <ul className="hf-list">
-            {items.map(item => <PluginRow key={item.id} item={item} t={t} onToggle={toggle} onRemove={remove} onKeep={keep} busy={busy} />)}
+            {items.map(item => <PluginRow key={item.id} item={item} t={t} onToggle={toggle} onRetry={retry} onRemove={remove} onKeep={keep} onConfigured={configured} busy={busy} />)}
           </ul>
         )}
     </div>

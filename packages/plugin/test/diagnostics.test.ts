@@ -1,7 +1,7 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { scanPlugin, type ComponentOutcome, type ForeignPlugin } from '@kirkchinese/harness-forge-core'
 import { mountLabel } from '../src/client/shared.js'
 import english from '../src/client/locale/en.json' with { type: 'json' }
@@ -9,11 +9,17 @@ import chinese from '../src/client/locale/zh.json' with { type: 'json' }
 import { mountsFor } from '../src/forge/ledger.js'
 import { forgeVersion, Workbench } from '../src/workbench/workbench.js'
 
+/** The temporary plugin folders a test made, removed after it. */
+const temporary: string[] = []
+afterEach(() => {
+  for (const root of temporary.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+
 const own = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')) as { version: string }
 
 function workbench(faults: unknown[], mounts: unknown[]): Workbench {
   const ledger = {
-    ctx: {}, statePath: '/state.json', dataRoot: '/data', live: new Map(),
+    ctx: {}, statePath: '/state.json', dataRoot: '/data', live: new Map(), retryable: () => true,
     list: () => [{ id: 'claude-code:demo', name: 'demo', source: 'claude-code', root: '/demo', installedAt: '', mounts }],
   }
   return new Workbench({ ctx: {}, ledger, shell: { powershell: 'pwsh', defaultKind: 'bash' }, faults: () => faults, lookup: () => undefined } as never)
@@ -37,9 +43,9 @@ describe('diagnostics', () => {
     const scanned = scanned_()
     const hooks = scanned.components.find(component => component.kind === 'hooks')!
     const outcome = { componentId: hooks.id, status: 'failed', level: 'L1b', evidence: 'runtime', message: 'Interrupt,Stop,SubagentStop', observations: [{ signal: 'Stop', ok: false, at: '', detail: 'stop.sh exited 1' }] } as ComponentOutcome
-    expect(mountsFor(scanned, new Map([[hooks.id, outcome]]))).toEqual([{ kind: 'hooks', name: 'inline', events: ['Interrupt', 'Stop', 'SubagentStop'], status: 'failed', error: 'Stop: stop.sh exited 1' }])
+    expect(mountsFor(scanned, new Map([[hooks.id, outcome]]))).toEqual([{ kind: 'hooks', name: 'inline', componentId: hooks.id, events: ['Interrupt', 'Stop', 'SubagentStop'], status: 'failed', error: 'Stop: stop.sh exited 1' }])
     const diagnosed = workbench([], mountsFor(scanned, new Map([[hooks.id, outcome]]))).diagnostics()
-    expect(diagnosed['failedMounts']).toEqual([{ pluginId: 'claude-code:demo', plugin: 'demo', kind: 'hooks', name: 'inline', events: ['Interrupt', 'Stop', 'SubagentStop'], error: 'Stop: stop.sh exited 1' }])
+    expect(diagnosed['failedMounts']).toEqual([{ pluginId: 'claude-code:demo', plugin: 'demo', kind: 'hooks', name: 'inline', events: ['Interrupt', 'Stop', 'SubagentStop'], error: 'Stop: stop.sh exited 1', componentId: hooks.id, retryable: true }])
   })
 
   it('words a failed mount for people, in their language', () => {
@@ -54,7 +60,8 @@ describe('diagnostics', () => {
 
 function scanned_(): ForeignPlugin {
   const root = mkdtempSync(join(tmpdir(), 'hf-diagnostics-'))
+  temporary.push(root)
   mkdirSync(join(root, '.claude-plugin'))
-  writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'demo', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'stop.sh' }] }], Interrupt: [], SubagentStop: [] } }))
+  writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'demo', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'stop.sh' }] }], Interrupt: [{ hooks: [{ type: 'command', command: 'stop.sh' }] }], SubagentStop: [{ hooks: [{ type: 'command', command: 'stop.sh' }] }] } }))
   return scanPlugin(root, { source: 'claude-code' }).plugin
 }

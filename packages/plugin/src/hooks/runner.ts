@@ -25,6 +25,7 @@ import { CATALOG_CALL_TOOL } from '../mcp/catalog.js'
 import { publicToolName } from '../mcp/policy.js'
 import { startActivation, type Activation } from '../dsh/subagents.js'
 import { messageOf } from '../shared/util.js'
+import { ensureDataFor, expandField, exportedEnvironment, partContract, type PartContract, type PartPlaces } from '../shared/plugin-environment.js'
 
 /** Paths and values a handler may reference. */
 export interface HandlerPlaces {
@@ -64,8 +65,6 @@ export interface HandlerOutcome extends RawRun {
   readonly durationMs: number
 }
 
-const PATH_PLACEHOLDERS = ['CLAUDE_PROJECT_DIR', 'CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA', 'PLUGIN_ROOT', 'PLUGIN_DATA'] as const
-
 /** Executes handlers against the host. */
 export class HandlerRunner {
   /**
@@ -83,22 +82,18 @@ export class HandlerRunner {
     private readonly toolPolicy: (call: McpToolCall) => McpToolVerdict | undefined = () => undefined,
   ) {}
 
-  /** The environment every command handler of a source receives. */
-  environment(places: HandlerPlaces, kind: 'bash' | 'powershell' | 'exec', agent?: unknown): Record<string, string | undefined> {
-    const posix = (value: string): string => value.replace(/\\/gu, '/')
-    const env: Record<string, string | undefined> = {
+  /**
+   * The environment every command handler of a source receives: the settings' `env`, then what its harness exports
+   * to hook commands (`plugin-environment.ts`). Paths take forward slashes, except in exec form and PowerShell,
+   * where Claude Code keeps them native (https://code.claude.com/docs/en/plugins/manifest-reference.md#quoting-and-path-separators).
+   */
+  environment(places: HandlerPlaces, kind: 'bash' | 'powershell' | 'exec', agent?: unknown, dialect: HookDialect = 'claude-code'): Record<string, string | undefined> {
+    return {
       ...this.settingsEnv(agent),
-      CLAUDE_PROJECT_DIR: posix(places.projectDir),
-      CLAUDE_PLUGIN_ROOT: posix(places.pluginRoot),
-      CLAUDE_PLUGIN_DATA: posix(places.dataDir),
-      PLUGIN_ROOT: posix(places.pluginRoot),
-      PLUGIN_DATA: posix(places.dataDir),
+      // Forward slashes for every form, as before: Git Bash needs them, and PowerShell and programs read them as well.
+      ...exportedEnvironment(hookContract(dialect), placesOf(places), places.options, 'forward'),
       CLAUDE_ENV_FILE: kind === 'powershell' ? undefined : places.envFile,
     }
-    for (const [key, value] of Object.entries(places.options)) {
-      env[`CLAUDE_PLUGIN_OPTION_${key.toUpperCase().replace(/[^A-Z0-9]+/gu, '_')}`] = value
-    }
-    return env
   }
 
   /** Run a command handler. */
@@ -107,17 +102,19 @@ export class HandlerRunner {
     const stdin = `${JSON.stringify(request.payload)}${request.dialect === 'claude-code' ? '\n' : ''}`
     const base = { cwd: places.cwd, stdin, ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}), signal: request.signal }
     const command = process.platform === 'win32' && handler.commandWindows !== undefined ? handler.commandWindows : handler.command
+    // The data directory exists before a process that is given it starts.
+    ensureDataFor(hookContract(request.dialect), placesOf(places))
     let outcome
     if (handler.args !== undefined) {
-      const substitute = (value: string): string => substituteExec(value, places)
-      outcome = await this.shell.runExec(substitute(command), handler.args.map(substitute), { ...base, env: this.environment(places, 'exec', request.agent) })
+      const substitute = (value: string): string => substituteExec(value, places, request.dialect)
+      outcome = await this.shell.runExec(substitute(command), handler.args.map(substitute), { ...base, env: this.environment(places, 'exec', request.agent, request.dialect) })
     } else {
       if (/\$\{user_config\./u.test(command)) {
         return { stdout: '', stderr: '', durationMs: 0, failure: { kind: 'start', message: 'a shell-form plugin hook command references ${user_config.*}; use CLAUDE_PLUGIN_OPTION_<KEY> or exec form' } }
       }
       const kind = handler.shell ?? this.shell.defaultKind
-      const line = kind === 'powershell' ? powershellPlaceholders(command) : command
-      outcome = await this.shell.runShell(line, kind, { ...base, env: this.environment(places, kind, request.agent) })
+      const line = kind === 'powershell' ? powershellPlaceholders(command, request.dialect) : command
+      outcome = await this.shell.runShell(line, kind, { ...base, env: this.environment(places, kind, request.agent, request.dialect) })
     }
     if (outcome.startError !== undefined) return { stdout: '', stderr: outcome.startError, durationMs: outcome.durationMs, failure: { kind: 'start', message: `failed to start: ${outcome.startError}` } }
     if (outcome.timedOut) return { stdout: outcome.stdout, stderr: outcome.stderr, durationMs: outcome.durationMs, failure: { kind: 'timeout', message: `timed out after ${String(request.timeoutMs)}ms` } }
@@ -328,25 +325,24 @@ function textDelta(chunk: unknown): string | undefined {
   return undefined
 }
 
-/** Exec form: placeholders are substituted as plain strings. */
-function substituteExec(value: string, places: HandlerPlaces): string {
-  const posix = (path: string): string => path.replace(/\\/gu, '/')
-  const values: Record<string, string> = {
-    CLAUDE_PROJECT_DIR: posix(places.projectDir),
-    CLAUDE_PLUGIN_ROOT: posix(places.pluginRoot),
-    CLAUDE_PLUGIN_DATA: posix(places.dataDir),
-    PLUGIN_ROOT: posix(places.pluginRoot),
-    PLUGIN_DATA: posix(places.dataDir),
-  }
-  return value
-    .replace(/\$\{user_config\.([A-Za-z0-9_.-]+)\}/gu, (_match, key: string) => places.options[key] ?? '')
-    .replace(/\$\{([A-Z_]+)\}/gu, (match, name: string) => values[name] ?? match)
+/** The contract of a hook command of this harness. */
+function hookContract(dialect: HookDialect): PartContract {
+  return partContract(dialect === 'codex' ? 'codex' : 'claude-code', 'hook-command')
 }
 
-/** PowerShell shell form: path placeholders become `${env:NAME}`. */
-export function powershellPlaceholders(command: string): string {
+function placesOf(places: HandlerPlaces): PartPlaces {
+  return { pluginRoot: places.pluginRoot, dataDir: places.dataDir, projectDir: places.projectDir }
+}
+
+/** Exec form: `${user_config.KEY}` and the harness's variables are substituted as plain strings, paths native. */
+function substituteExec(value: string, places: HandlerPlaces, dialect: HookDialect): string {
+  return expandField(value, hookContract(dialect), { ...placesOf(places), options: places.options })
+}
+
+/** PowerShell shell form: the exported variables' placeholders become `${env:NAME}`. */
+export function powershellPlaceholders(command: string, dialect: HookDialect = 'claude-code'): string {
   let out = command
-  for (const name of PATH_PLACEHOLDERS) out = out.split(`\${${name}}`).join(`\${env:${name}}`)
+  for (const name of hookContract(dialect).exports) out = out.split(`\${${name}}`).join(`\${env:${name}}`)
   return out
 }
 

@@ -29,7 +29,7 @@ dsh plugin --profile web add @kirkchinese/harness-forge
 
 这里只列出你在原工具里真正安装过的插件：Claude Code 的 `installed_plugins.json` 里用户范围（user scope）的安装、Codex 的 `config.toml` 中 `[plugins]` 列出的，以及 OpenCode 的 `~/.config/opencode/plugins`（或 `plugin`）文件夹下直接放着的插件文件和插件包、`~/.config/opencode/opencode.json(c)` 里配置的插件包。插件市场只是提供、你并没有安装的插件，以及原工具缓存里留下的其他版本，都不会列出；这些插件市场改为列在 **获取插件** 里（见下文）。只为某个项目安装的 Claude Code 插件（`--scope project` 或 `--scope local`）也不列出：它只在那个项目的会话里加载。
 
-点 **全部迁移** 迁移所有尚未迁移的内容，或者逐个插件迁移。迁移不会改动原工具里的任何东西：插件从原来的安装位置运行。在 Claude Code（`enabledPlugins`）或 Codex（`enabled = false`）里关掉的插件仍会列出，并标为 **已在 Claude Code 中关闭** 或 **已在 Codex 中关闭**；**全部迁移** 不会带上它，也不计入数量。你仍可以单独迁移它，这会让它在 DSH 里启用。
+点 **全部迁移** 迁移所有尚未迁移的内容，或者逐个插件迁移。迁移不会改动原工具里的任何东西：插件从原来的安装位置运行。有些插件依赖你自己的设置：插件的 hook 如果调用你设置里的 MCP 服务（例如 OpenAI 随 Codex 附带的 `browser` 和 `chrome` 插件，它们的 hook 调用 `~/.codex/config.toml` 里的 `node_repl`），在你把这些设置也迁移过来之前会显示 **需要你的设置**；它那一行有一个按钮可以直接迁移。在 Claude Code（`enabledPlugins`）或 Codex（`enabled = false`）里关掉的插件仍会列出，并标为 **已在 Claude Code 中关闭** 或 **已在 Codex 中关闭**；**全部迁移** 不会带上它，也不计入数量。你仍可以单独迁移它，这会让它在 DSH 里启用。
 
 ## 从网络获取插件
 
@@ -56,7 +56,7 @@ dsh plugin --profile web add @kirkchinese/harness-forge
 - **有没有 git。** 装了 git 时，Harness Forge 会做浅克隆；如果插件在子目录里，还只检出那个子目录。没有 git 时（Windows 上很常见），GitHub 仓库会通过 HTTPS 下载压缩包；其他 git 托管站点需要 git。
 - **更新。** 在 **通过“获取插件”安装** 下点 **检查更新**，它会把每个插件的提交（或 npm 版本）与来源当前指向的版本比较。**更新** 会获取检查时找到的那个版本，先像安装一样请你确认（显示哪些部分是新增的、哪些有改动，以及它是否会运行代码），确认后才应用，你关掉的部分保持关闭。
 - **移除。** 在 **已迁移** 中移除插件，它下载的文件会一并删除。
-- **代理。** Harness Forge、git 和 npm 都会使用 `HTTPS_PROXY`、`HTTP_PROXY` 或 `ALL_PROXY` 中的代理，并跳过 `NO_PROXY` 中的主机。通过代理时，Harness Forge 只访问 GitHub（`github.com`, `codeload.github.com`, `api.github.com`, `raw.githubusercontent.com`, `objects.githubusercontent.com`）、npm 官方仓库（`registry.npmjs.org`）或你配置的仓库，以及你粘贴的来源所在的主机。插件市场如果指向其他主机，会被拒绝，并给出主机名。
+- **代理。** Harness Forge、git 和 npm 都会使用 `HTTPS_PROXY`、`HTTP_PROXY` 或 `ALL_PROXY` 中的代理，并跳过 `NO_PROXY` 中的主机。通过代理时，Harness Forge 只访问 GitHub（`github.com`, `codeload.github.com`, `api.github.com`, `raw.githubusercontent.com`, `objects.githubusercontent.com`）、npm 官方仓库（`registry.npmjs.org`）或你配置的仓库，以及你粘贴的来源所在的主机。插件市场如果指向其他主机，会被拒绝，并给出主机名。在启用 fake-IP DNS 的代理后面（TUN 模式下的 mihomo/Clash Meta、sing-box、Surge，会把主机名解析成 `198.18.x.x` 地址）也是一样：插件市场条目指向其他主机时会被拒绝，提示里会说明是 fake-IP DNS。请自己粘贴那个来源，或者在代理里给该主机加一条 DIRECT 规则。检测到这种代理时，**诊断**页会说明。
 - **不支持的内容。** 需要运行命令的市场条目（`"source": "command"`）会列出但不能安装，因为那会在你的电脑上运行市场提供的命令。ZIP64 格式的 zip 压缩包同样不支持。
 
 原工具添加过的插件市场（Claude Code 的 `known_marketplaces.json`、Codex 的本地 `[marketplaces]`）列在 **本机** 下。其中的插件不会随 **全部迁移** 一起迁移：打开市场后，按需逐个安装，每次安装都会先经过上面同样的确认，列出插件包含的部分以及哪些会运行代码。Harness Forge 安装的是打开确认界面时复制的一份副本，插件市场的文件夹保持原工具管理的样子。同一个输入框也可以打开其他已在磁盘上的插件市场文件夹。

@@ -3,14 +3,17 @@
  * Claude Code locates them: Git Bash on Windows (`CLAUDE_CODE_GIT_BASH_PATH`,
  * then next to `git.exe`, then the standard install directories), bash
  * elsewhere (`/bin/sh` without it); PowerShell 7 (`pwsh.exe`) before Windows
- * PowerShell. Processes inherit the user's environment, outside any model-tool
- * sandbox, apart from the `OTEL_*` exporter variables Claude Code strips from
- * every subprocess.
+ * PowerShell. Processes run outside any model-tool sandbox and start from
+ * DSH's scrubbed environment (`shared/child-env.ts`): no credential-shaped or
+ * `DSH_*` name reaches them unless a layer names it. Claude Code passes its
+ * whole environment to hooks; the `OTEL_*` exporter variables it strips from
+ * every subprocess are stripped here too.
  * @module @kirkchinese/harness-forge
  */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { delimiter, dirname, join } from 'node:path'
 import { runProcess, type ProcessOutcome } from './process.js'
+import { childBaseEnv } from '../shared/child-env.js'
 
 /** How one process runs. */
 export interface RunOptions {
@@ -29,7 +32,7 @@ export interface ForeignShell {
   readonly powershell: string
   /** The shell a shell-form command uses when none is named. */
   readonly defaultKind: 'bash' | 'powershell'
-  /** The environment foreign processes start from, with `extra` applied. */
+  /** The environment foreign processes start from (DSH's scrubbed one), with `extra` applied. */
   environment(extra?: Readonly<Record<string, string | undefined>>): NodeJS.ProcessEnv
   /** Run a shell-form command line. */
   runShell(command: string, kind: 'bash' | 'powershell', options: RunOptions): Promise<ProcessOutcome>
@@ -94,27 +97,32 @@ export function python3Shim(shimRoot: string, env: NodeJS.ProcessEnv = process.e
 }
 
 /**
- * Build the executors.
+ * Build the executors, found on the PATH of the environment now.
  * @param shimRoot - writable directory for command shims (see {@link python3Shim}) and the files that hold hook input.
  * @param onLeftover - told of a hook input file that could not be removed.
  */
-export function createForeignShell(base: NodeJS.ProcessEnv = process.env, shimRoot?: string, onLeftover?: (path: string) => void): ForeignShell {
-  const posix = findPosixShell(base)
-  const powershell = findPowerShell(base)
-  const shims = shimRoot === undefined ? undefined : python3Shim(shimRoot, base)
+export function createForeignShell(shimRoot?: string, onLeftover?: (path: string) => void): ForeignShell {
+  const posix = findPosixShell()
+  const powershell = findPowerShell()
+  const shims = shimRoot === undefined ? undefined : python3Shim(shimRoot)
   const prefix = [...(shims !== undefined ? [shims] : []), ...(posix?.pathPrefix ?? [])]
   const environment = (extra: Readonly<Record<string, string | undefined>> = {}): NodeJS.ProcessEnv => {
     const env: NodeJS.ProcessEnv = {}
-    for (const [key, value] of Object.entries(base)) {
+    for (const [key, value] of Object.entries(childBaseEnv())) {
       if (!key.startsWith('OTEL_')) env[key] = value
     }
+    for (const [key, value] of Object.entries(extra)) {
+      // Windows reads names whatever their case: keep one spelling, the one a layer gave last.
+      if (process.platform === 'win32') {
+        for (const name of Object.keys(env)) if (name !== key && name.toUpperCase() === key.toUpperCase()) delete env[name]
+      }
+      if (value === undefined) delete env[key]
+      else env[key] = value
+    }
+    // The shell's own folders lead PATH even when a layer (a mod's `$.env`) set it, so `bash` and the python3 shim resolve.
     if (prefix.length > 0) {
       const key = Object.keys(env).find(name => name.toUpperCase() === 'PATH') ?? 'PATH'
       env[key] = [...prefix, env[key] ?? ''].join(delimiter)
-    }
-    for (const [key, value] of Object.entries(extra)) {
-      if (value === undefined) delete env[key]
-      else env[key] = value
     }
     return env
   }

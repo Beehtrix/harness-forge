@@ -1,0 +1,64 @@
+name: A plugin doesn't work in DSH / 插件在 DSH 里不能用
+description: A Claude Code, Codex, OpenCode or other plugin that Harness Forge doesn't read, migrate or run as expected. / Harness Forge 没能正确读取、迁移或运行的插件。
+title: "[plugin] "
+labels: ["plugin-compat"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. The more exact it is, the faster it can be fixed. No code needed.
+        谢谢报告。写得越具体，修得越快。不需要写代码。
+  - type: input
+    id: source
+    attributes:
+      label: Plugin / 插件
+      description: "Where it comes from: `owner/repo`, a git URL, a marketplace and its entry name, an npm package, or a local path. / 来源：`owner/repo`、git URL、市场及条目名、npm 包或本地路径。"
+      placeholder: "anthropics/claude-plugins-official › superpowers"
+    validations:
+      required: true
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Harness / 原工具
+      description: The harness the plugin was written for. / 插件原本面向的工具。
+      options:
+        - Claude Code
+        - Codex
+        - OpenCode
+        - Other / 其他
+    validations:
+      required: true
+  - type: textarea
+    id: shown
+    attributes:
+      label: What Harness Forge shows / Harness Forge 显示什么
+      description: "What **Discover & migrate** or **Migrated** shows for this plugin (working, partly working, not possible, and the reason). A screenshot helps. / 这个插件在 **发现与迁移** 或 **已迁移** 里的显示（可用、部分可用、无法使用及原因）。可以附截图。"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected / 你期望的效果
+      description: What the plugin does in its original harness, and what happens in DSH instead. / 插件在原工具里的效果，以及在 DSH 里实际发生了什么。
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics / 诊断
+      description: "The text under **More › Diagnostics** in Harness Forge, including **Technical details**. / Harness Forge 里 **更多 › 诊断** 的文字，包括 **技术细节**。"
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: DSH and Harness Forge versions / DSH 和 Harness Forge 版本
+      placeholder: "DSH 0.2.2-rc.5, Harness Forge 0.5.1"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS / 操作系统
+      placeholder: "Windows 11 / macOS 15 / Ubuntu 24.04"
+    validations:
+      required: true

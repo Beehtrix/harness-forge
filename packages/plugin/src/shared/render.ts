@@ -21,6 +21,8 @@ import { isInside, linksReachNewShare, reachesNewShare, realOrLexical, stripTrai
 import { redirectFiles } from '../hooks/condition.js'
 import { powershellCommand } from '../hooks/powershell-aliases.js'
 import { powershellAmpersand } from '../hooks/shell-commands.js'
+import { contentOptionText, ensureDataFor, ensurePluginData, exportedEnvironment, partContract, PLUGIN_VARIABLES, variableValue, type PartPlaces, type PluginVariable } from './plugin-environment.js'
+import { USER_CONFIG_REFERENCE } from './user-config.js'
 import type { ForeignShell } from '../hooks/shell.js'
 
 /** Everything a body may reference. */
@@ -46,6 +48,11 @@ export interface RenderContext {
    * `plugin` (default: the plugin and the workspace) or `project` (the workspace only).
    */
   readonly scope?: 'user' | 'project' | 'plugin'
+  /**
+   * The plugin's `userConfig` as a body sees it: its non-sensitive values and the keys of its sensitive options
+   * (`contentOptions`). Absent, as for a command, a reference stays as written.
+   */
+  readonly options?: Pick<PartPlaces, 'options' | 'sensitiveOptions'>
   /** Set when no shell line of this body may run (the workspace is not trusted): why, shown in place of each. */
   readonly refuseShell?: string
 }
@@ -66,8 +73,15 @@ export interface RenderedBody {
 const COMMAND_TIMEOUT_MS = 120_000
 const FILE_LIMIT = 256 * 1024
 
+/** What a body's text resolves, and what its shell lines are given (`plugin-environment.ts`). */
+const CONTENT = partContract('claude-code', 'content')
+const CONTENT_SHELL = partContract('claude-code', 'content-shell')
+
 /** `\$`, a path variable, `$ARGUMENTS[n]`, `$ARGUMENTS`, `$n` or `$name`. */
-const PLACEHOLDER = /\\\$|\$\{(CLAUDE_SKILL_DIR|CLAUDE_PROJECT_DIR|CLAUDE_SESSION_ID|CLAUDE_PLUGIN_ROOT|CLAUDE_PLUGIN_DATA)\}|\$ARGUMENTS\[(\d+)\]|\$ARGUMENTS\b|\$(\d+)|\$([A-Za-z_][A-Za-z0-9_-]*)/gu
+const PLACEHOLDER = new RegExp(`\\\\\\$|\\$\\{(${CONTENT.resolves.join('|')})\\}|\\$ARGUMENTS\\[(\\d+)\\]|\\$ARGUMENTS\\b|\\$(\\d+)|\\$([A-Za-z_][A-Za-z0-9_-]*)`, 'gu')
+
+/** A body's prose: the placeholders above and `${user_config.KEY}`, which no shell line takes. */
+const TEXT_PLACEHOLDER = new RegExp(`${PLACEHOLDER.source}|${USER_CONFIG_REFERENCE.source}`, 'gu')
 
 /** One piece of a template: prose, or a shell line with what stood before it. */
 type Segment = { readonly kind: 'text'; readonly text: string } | { readonly kind: 'shell'; readonly command: string; readonly lead: string }
@@ -163,8 +177,9 @@ export async function renderBody(body: string, context: RenderContext): Promise<
     return undefined
   }
   const substituteText = (text: string): string => text
-    .replace(PLACEHOLDER, (match, variable: string | undefined, indexed: string | undefined, short: string | undefined, name: string | undefined) => {
+    .replace(TEXT_PLACEHOLDER, (match, variable: string | undefined, indexed: string | undefined, short: string | undefined, name: string | undefined, option: string | undefined) => {
       if (match === '\\$') return '\\$'
+      if (option !== undefined) return contentOptionText(option, placesOf(context)) ?? match
       return valueOf(match, variable, indexed, short, name) ?? match
     })
     .replace(/\\\$(?=\d|ARGUMENTS|[A-Za-z_])/gu, '$')
@@ -273,16 +288,24 @@ export function splitArguments(raw: string): string[] {
   return args
 }
 
-function pathVariable(name: string, context: RenderContext): string | undefined {
-  const posix = (path: string | undefined): string | undefined => path?.replace(/\\/gu, '/')
-  switch (name) {
-    case 'CLAUDE_SKILL_DIR': return posix(context.skillDir)
-    case 'CLAUDE_PROJECT_DIR': return posix(context.cwd)
-    case 'CLAUDE_SESSION_ID': return context.sessionId
-    case 'CLAUDE_PLUGIN_ROOT': return posix(context.pluginRoot)
-    case 'CLAUDE_PLUGIN_DATA': return posix(context.dataDir)
-    default: return undefined
+/** The places of a body's variables. */
+function placesOf(context: RenderContext): PartPlaces {
+  return {
+    projectDir: context.cwd,
+    ...(context.pluginRoot !== undefined ? { pluginRoot: context.pluginRoot } : {}),
+    ...(context.dataDir !== undefined ? { dataDir: context.dataDir } : {}),
+    ...(context.skillDir !== undefined ? { skillDir: context.skillDir } : {}),
+    ...(context.sessionId !== undefined ? { sessionId: context.sessionId } : {}),
+    ...context.options,
   }
+}
+
+/** A path variable's value, with forward slashes; the data directory is created on its first reference, as in Claude Code. */
+function pathVariable(name: string, context: RenderContext): string | undefined {
+  if (!(CONTENT.resolves as readonly string[]).includes(name)) return undefined
+  const variable = name as PluginVariable
+  if (PLUGIN_VARIABLES[variable].data === true && context.dataDir !== undefined) ensurePluginData(context.dataDir)
+  return variableValue(variable, placesOf(context), 'forward')
 }
 
 /** The environment variable that will hold a placeholder's value, or undefined to leave the placeholder as written. */
@@ -499,7 +522,7 @@ const TEST_OPERATOR = /^(?:-[bcdefghknprsStuwxzGLNO]|-(?:eq|ne|lt|le|gt|ge|nt|ot
 const DEFINES = { bash: /\bfunction\s|[\w.:-]\s*\(\s*\)|\balias\b/u, powershell: /\b(?:function|filter|workflow)\s|\b(?:set|new)-alias\b|\b(?:sal|nal)\b|\b(?:function|alias):/iu }
 
 /** Path variables the host sets: never user or model input. */
-const HOST_VARIABLE = /\$\{(?:CLAUDE_SKILL_DIR|CLAUDE_PROJECT_DIR|CLAUDE_PLUGIN_ROOT|CLAUDE_PLUGIN_DATA)\}/gu
+const HOST_VARIABLE = new RegExp(`\\$\\{(?:${CONTENT.resolves.filter(name => PLUGIN_VARIABLES[name].directory).join('|')})\\}`, 'gu')
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/u
 
 /**
@@ -1101,7 +1124,7 @@ export function shellCommand(command: string, kind: 'bash' | 'powershell', value
         const key = value(match[0], match[1], match[2], match[3], match[4])
         if (key !== undefined) {
           if (frame !== undefined && !(stack.length === 1 && frame.kind === 'dq')) return { refused: `an argument or path variable stands inside ${WHERE[frame.kind]}` }
-          const host = match[1] !== undefined && match[1] !== 'CLAUDE_SESSION_ID'
+          const host = match[1] !== undefined && PLUGIN_VARIABLES[match[1] as PluginVariable].directory
           const placement = argumentOf(words, wordAt === undefined ? '' : command.slice(wordAt, index), kind, host)
           if (placement === 'refused' || defines) return { refused: 'an argument or path variable stands where it is not plainly an argument of a command' }
           if (placement === 'operand') operands.push(key)
@@ -1263,15 +1286,12 @@ function commandStart(command: string, index: number): boolean {
 }
 
 async function execute(command: string, kind: 'bash' | 'powershell', values: Readonly<Record<string, string>>, context: RenderContext): Promise<string> {
+  // The data directory exists before a shell line that is given it runs.
+  ensureDataFor(CONTENT_SHELL, placesOf(context))
   const result = await context.shell.runShell(command, kind, {
     cwd: context.cwd,
     timeoutMs: COMMAND_TIMEOUT_MS,
-    env: {
-      ...values,
-      ...(context.pluginRoot !== undefined ? { CLAUDE_PLUGIN_ROOT: context.pluginRoot.replace(/\\/gu, '/') } : {}),
-      ...(context.dataDir !== undefined ? { CLAUDE_PLUGIN_DATA: context.dataDir.replace(/\\/gu, '/') } : {}),
-      CLAUDE_PROJECT_DIR: context.cwd.replace(/\\/gu, '/'),
-    },
+    env: { ...values, ...exportedEnvironment(CONTENT_SHELL, placesOf(context), {}, 'forward') },
     ...(context.signal !== undefined ? { signal: context.signal } : {}),
   })
   if (result.startError !== undefined) return `[command failed: ${result.startError}]`

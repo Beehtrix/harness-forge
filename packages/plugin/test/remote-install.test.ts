@@ -367,4 +367,48 @@ describe('plugins from the network', { timeout: 120_000 }, () => {
     const plan = await forge.remote.prepare('https://example.com/marketplace.json', 'ext')
     expect(plan.name).toBe('hosted-ext')
   })
+
+  it('reads each entry at a marketplace root with only the skills it lists, now and after the copy is read again', async () => {
+    const market = repo({
+      '.claude-plugin/marketplace.json': JSON.stringify({
+        name: 'skills-market',
+        owner: { name: 'Test' },
+        plugins: [
+          { name: 'docs', source: './', strict: false, skills: ['./skills/pdf'] },
+          { name: 'examples', source: './', strict: false, skills: ['./skills/art', './skills/canvas'] },
+        ],
+      }),
+      'skills/pdf/SKILL.md': skill('pdf', 'PDF'),
+      'skills/pdf/REFERENCE.md': '# Reference\n',
+      'skills/art/SKILL.md': skill('art', 'ART'),
+      'skills/canvas/SKILL.md': skill('canvas', 'CANVAS'),
+    })
+    const forge = forgeIn(tempRoot())
+    await forge.start()
+    const docs = await forge.remote.prepare(market.url, 'docs')
+    expect(docs.parts.map(part => part.name)).toEqual(['pdf'])
+    const examples = await forge.remote.prepare(market.url, 'examples')
+    expect(examples.parts.map(part => part.name).sort()).toEqual(['art', 'canvas'])
+    await forge.remote.install(docs.token)
+    const [record] = forge.list()
+    // Every later read of the copy (follow, update checks, a fresh start) reads it with the same entry.
+    expect(forge.scan(record!.root, 'claude-code').components.map(component => component.name)).toEqual(['pdf'])
+  })
+
+  it('says a source that is itself a marketplace is one, and how to open it, instead of "no plugin parts"', async () => {
+    const nested = repo({
+      '.claude-plugin/marketplace.json': JSON.stringify({ name: 'inner', owner: { name: 'Test' }, plugins: [{ name: 'tool', source: './plugins/tool' }] }),
+      'plugins/tool/skills/t/SKILL.md': skill('t', 'T'),
+    })
+    const market = repo({
+      '.claude-plugin/marketplace.json': JSON.stringify({ name: 'outer', owner: { name: 'Test' }, plugins: [{ name: 'inner', source: { source: 'url', url: 'https://git.test/inner.git' } }] }),
+    })
+    const forge = forgeIn(tempRoot(), httpsAs({ 'https://git.test/inner.git': nested.url }))
+    await forge.start()
+    const refused = await forge.remote.prepare(market.url, 'inner').then(() => undefined, (error: unknown) => error)
+    expect(refused).toMatchObject({ code: 'source-is-marketplace', at: 'https://git.test/inner.git', open: `https://git.test/inner.git#${nested.head()}` })
+    expect((refused as Error).message).toBe('https://git.test/inner.git is a marketplace, not a plugin.')
+    const view = await forge.remote.open((refused as { open: string }).open)
+    expect(view).toMatchObject({ kind: 'marketplace', name: 'inner' })
+  })
 })

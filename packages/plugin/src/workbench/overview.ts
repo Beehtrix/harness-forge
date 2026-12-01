@@ -11,19 +11,24 @@
  * | `needs-port` | DSH has no equivalent; DSH's creation mode can write an adapter from its brief |
  * | `unsupported` | DSH has no equivalent and none can be written from what the plugin declares |
  * | `failed` | setting it up or running it failed |
+ * | `needs-settings` | its hooks call (or a skill declares) an MCP server from the person's own settings of that harness, which are not migrated (or that server is off there) |
+ * | `needs-configuration` | it uses a plugin `userConfig` option that is required and has no value yet (or a remote server's URL uses one with none); it starts once the person gives it |
  * | `inactive` | the part of Harness Forge that runs it is switched off |
  * | `off` | the person switched this part off |
  *
  * A reason is a code the browser words in the person's language, plus the
- * specifics (event names, the error) as they are. A plugin not migrated yet
+ * specifics (event names, the error) as they are. A note is worded the same
+ * way but leaves the state as it is: a skill naming tools DSH may not have. A plugin not migrated yet
  * shows the states its parts would have, predicted from its scan.
  * @module @kirkchinese/harness-forge
  */
 import { basename, dirname } from 'node:path'
 import type { DetachedReason, InstalledPluginRecord } from '../forge/state.js'
+import { hookDependency, skillDependency, type HookDependency, type OwnSettings, type ServerTools } from '../forge/hook-dependency.js'
+import { missingOptions, unsetRequired, userConfigOptions, type UserConfigValue } from '../shared/user-config.js'
 import { adapterPackageName, assess, dialects, type ComponentOutcome, type ForeignComponent, type ForeignPlugin, type Gap, type PluginIdProblem } from '@kirkchinese/harness-forge-core'
 
-export type PartState = 'works' | 'partial' | 'needs-port' | 'unsupported' | 'failed' | 'inactive' | 'off' | 'provided'
+export type PartState = 'works' | 'partial' | 'needs-port' | 'unsupported' | 'failed' | 'inactive' | 'off' | 'provided' | 'needs-settings' | 'needs-configuration'
 
 export type ReasonCode =
   | 'events-never-raised'
@@ -39,13 +44,35 @@ export type ReasonCode =
   | 'disabled-in-config'
   | 'disabled-in-claude-code'
   | 'needs-chatgpt-sign-in'
+  | 'no-url'
+  | 'no-command'
+  | 'user-config-undeclared'
   | 'run-failed'
   | 'setup-failed'
   | 'unreadable'
   | 'folder-gone'
   | 'not-followed'
   | 'row-off'
+  | 'needs-own-settings'
+  | 'hook-server-missing'
+  | 'skill-needs-own-settings'
+  | 'skill-server-missing'
+  | 'host-only-tool'
+  | 'mentions-tools'
+  | 'needs-configuration'
   | 'other'
+
+/**
+ * Why a part is in its state: a code the browser words, and the specifics. A `needs-own-settings` reason names the
+ * server in `detail`, and the harness and file of the settings that provide it; a `host-only-tool` reason names the
+ * tool, and in `harness` the harness that has it.
+ */
+export interface PartReason {
+  readonly code: ReasonCode
+  readonly detail: string
+  readonly settings?: { readonly harness: string; readonly file: string }
+  readonly harness?: string
+}
 
 export interface OverviewPart {
   readonly id: string
@@ -54,7 +81,9 @@ export interface OverviewPart {
   readonly state: PartState
   /** Whether a run in DSH was observed (a `works` part that is only set up says so). */
   readonly checked: boolean
-  readonly reasons: ReadonlyArray<{ readonly code: ReasonCode; readonly detail: string }>
+  readonly reasons: readonly PartReason[]
+  /** What the person should know that does not change the state (`mentions-tools`). */
+  readonly notes?: readonly PartReason[]
   /** The gap an adapter can close (needs-port, and partial parts an adapter could complete). */
   readonly portGap?: string
   /** The installed adapter that covers this part. */
@@ -94,6 +123,10 @@ export interface OverviewItem {
   readonly detached?: { readonly reason: DetachedReason; readonly harness: string; readonly folderGone: boolean }
   /** The last update its harness made, which the migrated plugin followed. */
   readonly updated?: { readonly harness: string; readonly from?: string; readonly to?: string; readonly at: string }
+  /** Parts a fresh read of its folder no longer produced, dropped from the record (see `RederivedRecord`). */
+  readonly rederived?: { readonly at: string; readonly dropped: readonly string[] }
+  /** It declares `userConfig` options: how many, and the required ones with no value yet (the Configure form). */
+  readonly config?: { readonly options: number; readonly unset: readonly string[] }
 }
 
 /**
@@ -142,7 +175,7 @@ export function coveringAdapter(plugin: Pick<ForeignPlugin, 'name'>, component: 
 const ALWAYS_SHOWN: ReadonlySet<string> = new Set(['claude-code', 'codex', 'opencode'])
 
 function emptyCounts(): Record<PartState, number> {
-  return { works: 0, partial: 0, 'needs-port': 0, unsupported: 0, failed: 0, inactive: 0, off: 0, provided: 0 }
+  return { works: 0, partial: 0, 'needs-port': 0, unsupported: 0, failed: 0, inactive: 0, off: 0, provided: 0, 'needs-settings': 0, 'needs-configuration': 0 }
 }
 
 /** The specifics after "…: " in a gap summary (event or handler names), else the summary. */
@@ -192,12 +225,44 @@ export function actsAtSessionStart(component: ForeignComponent): boolean {
 }
 
 /** The state of one part, from what happened when it was set up and run (or, before migration, from its gaps). */
-export function partOf(component: ForeignComponent, gaps: readonly Gap[], outcome: ComponentOutcome | undefined, adapter: string | undefined, off = false): OverviewPart {
-  const part = stateOfPart(component, gaps, outcome, adapter, off)
+export function partOf(component: ForeignComponent, gaps: readonly Gap[], outcome: ComponentOutcome | undefined, adapter: string | undefined, off = false, dependency?: HookDependency, unset: readonly string[] = []): OverviewPart {
+  const stated = stateOfPart(component, gaps, outcome, adapter, off, dependency, unset)
+  const notes = stated.state === 'off' || stated.adapter !== undefined ? [] : dependencyNotes(dependency)
+  const part = notes.length > 0 ? { ...stated, notes } : stated
   return actsAtSessionStart(component) ? { ...part, atStart: true } : part
 }
 
-function stateOfPart(component: ForeignComponent, gaps: readonly Gap[], outcome: ComponentOutcome | undefined, adapter: string | undefined, off: boolean): OverviewPart {
+/** What a part depends on, as the dependency model finds it: a hooks part's servers, a skill's servers and tools. */
+export function dependencyOf(plugin: ForeignPlugin, component: ForeignComponent, settings: OwnSettings, serverTools?: ServerTools): HookDependency | undefined {
+  if (component.kind === 'hooks') return hookDependency(plugin, component, settings)
+  if (component.kind === 'skill') return skillDependency(plugin, component, settings, serverTools)
+  return undefined
+}
+
+/** The notes a dependency gives: the names a skill mentions that DSH may not have. */
+export function dependencyNotes(dependency: HookDependency | undefined): PartReason[] {
+  return (dependency?.mentions ?? []).length > 0 ? [{ code: 'mentions-tools', detail: dependency!.mentions!.join(', ') }] : []
+}
+
+/** Whether a dependency changes a part's state; one that only notes mentions does not. */
+function blocks(dependency: HookDependency | undefined): dependency is HookDependency {
+  return dependency !== undefined && (dependency.missing.length > 0 || dependency.needsSettings.length > 0 || (dependency.hostOnly ?? []).length > 0)
+}
+
+/**
+ * The reasons a part's dependency gives: the servers no one provides, then those the person's settings would, then a
+ * skill's host-only tools. A skill's servers are the ones it declares, worded as such.
+ */
+export function dependencyReasons(dependency: HookDependency, kind: ForeignComponent['kind'] = 'hooks'): PartReason[] {
+  const skill = kind === 'skill'
+  return [
+    ...dependency.missing.map(server => ({ code: skill ? 'skill-server-missing' as const : 'hook-server-missing' as const, detail: server })),
+    ...dependency.needsSettings.map(server => ({ code: skill ? 'skill-needs-own-settings' as const : 'needs-own-settings' as const, detail: server, settings: { harness: dependency.harness, file: dependency.file } })),
+    ...(dependency.hostOnly ?? []).map(({ tool, harness }) => ({ code: 'host-only-tool' as const, detail: tool, harness })),
+  ]
+}
+
+function stateOfPart(component: ForeignComponent, gaps: readonly Gap[], outcome: ComponentOutcome | undefined, adapter: string | undefined, off: boolean, dependency: HookDependency | undefined, unset: readonly string[]): OverviewPart {
   const own = gaps.filter(gap => gap.componentId === component.id && gap.kind !== 'license' && gap.kind !== 'runtime-failure')
   const base = { id: component.id, kind: component.kind, name: component.name }
   if (off) return { ...base, state: 'off', checked: false, reasons: [] }
@@ -211,6 +276,18 @@ function stateOfPart(component: ForeignComponent, gaps: readonly Gap[], outcome:
   }
   // The detail is the row that is off (`skills`, `mcp`, …), for the browser to name.
   if (outcome?.status === 'inactive') return { ...base, state: 'inactive', checked: false, reasons: [{ code: 'row-off', detail: /the (\S+) row is off/u.exec(outcome.message ?? '')?.[1] ?? '' }] }
+  // It waits for options nobody gave yet: computed from the values as they are now, so it clears as they are saved.
+  if (unset.length > 0) return { ...base, state: 'needs-configuration', checked: false, reasons: [{ code: 'needs-configuration', detail: unset.join(', ') }] }
+  // Its hooks call servers that are not there: what is missing says why it does not work, before any run that failed
+  // for that reason. A server no one provides is a gap nothing here can fill; one in the person's settings waits for
+  // them, and the part works once they are migrated (this is computed afresh each time, never stored). A skill is
+  // still read and offered without what it declares or calls, so it works in part.
+  if (blocks(dependency)) {
+    const reasons = dependencyReasons(dependency, component.kind)
+    const lacking = dependency.missing.length > 0 || (dependency.hostOnly ?? []).length > 0
+    const state: PartState = !lacking ? 'needs-settings' : component.kind === 'skill' ? 'partial' : 'unsupported'
+    return { ...base, state, checked: false, reasons }
+  }
   const observations = outcome?.observations ?? []
   const failedRuns = observations.filter(item => !item.ok)
   if (outcome?.status === 'failed') {
@@ -236,12 +313,19 @@ export function itemOf(
   plugin: ForeignPlugin,
   record: { readonly outcomes?: readonly ComponentOutcome[]; readonly compat?: { readonly gaps: readonly Gap[] }; readonly disabled?: readonly string[] } | undefined,
   adapters: readonly AdapterCoverage[] = [],
+  settings: OwnSettings = { plugin: undefined },
+  saved: Readonly<Record<string, UserConfigValue>> = {},
+  /** The tools its mounted MCP servers registered, where known (see `McpApi.serverTools`). */
+  serverTools?: ServerTools,
 ): OverviewItem {
   const gaps = record?.compat?.gaps ?? assess(plugin).gaps
   const outcomes = new Map((record?.outcomes ?? []).map(outcome => [outcome.componentId, outcome]))
   const coveredBy = (component: ForeignComponent): string | undefined => coveringAdapter(plugin, component, adapters)
   const disabled = new Set(record?.disabled ?? [])
-  const parts = plugin.components.map(component => partOf(component, gaps, outcomes.get(component.id), coveredBy(component), disabled.has(component.id)))
+  const declared = userConfigOptions(plugin.manifest)
+  const unsetOptions = unsetRequired(declared, saved)
+  const unsetOf = (component: ForeignComponent): string[] => component.kind === 'other' && component.originalKind === 'user-config' ? unsetOptions : missingOptions(plugin, component, declared, saved)
+  const parts = plugin.components.map(component => partOf(component, gaps, outcomes.get(component.id), coveredBy(component), disabled.has(component.id), dependencyOf(plugin, component, settings, serverTools), unsetOf(component)))
   const counts = emptyCounts()
   for (const part of parts) counts[part.state]++
   return {
@@ -255,6 +339,7 @@ export function itemOf(
     parts,
     counts,
     checked: parts.filter(part => part.state === 'works' && part.checked).length,
+    ...(declared.length > 0 ? { config: { options: declared.length, unset: unsetOptions } } : {}),
   }
 }
 
@@ -288,9 +373,12 @@ export function unreadableItemOf(record: { readonly id: string; readonly name: s
  * A migrated item as its harness install has it: a detached one's parts (but those the person switched off, or that
  * could not be withdrawn) do not run, saying so; an updated one says from which version.
  */
-export function followedItemOf(item: OverviewItem, record: Pick<InstalledPluginRecord, 'harnessInstall' | 'detached' | 'harnessUpdate' | 'root'> | undefined, folderGone: boolean): OverviewItem {
+export function followedItemOf(item: OverviewItem, record: Pick<InstalledPluginRecord, 'harnessInstall' | 'detached' | 'harnessUpdate' | 'rederived' | 'root'> | undefined, folderGone: boolean): OverviewItem {
   const harness = record?.harnessInstall?.harness ?? item.source
-  const updated = record?.harnessUpdate === undefined ? {} : { updated: { harness, ...record.harnessUpdate } }
+  const updated = {
+    ...(record?.harnessUpdate === undefined ? {} : { updated: { harness, ...record.harnessUpdate } }),
+    ...(record?.rederived === undefined ? {} : { rederived: record.rederived }),
+  }
   if (record?.detached === undefined) return { ...item, ...updated }
   const parts = item.parts.map((part): OverviewPart => part.state === 'off' || part.state === 'failed' ? part : { ...part, state: 'inactive', checked: false, reasons: [{ code: 'not-followed', detail: harness }] })
   const counts = emptyCounts()

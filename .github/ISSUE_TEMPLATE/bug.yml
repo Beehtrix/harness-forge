@@ -1,0 +1,50 @@
+name: Bug / 缺陷
+description: Harness Forge itself does something wrong (not one particular plugin). / Harness Forge 本身出错（不限于某个插件）。
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a plugin that doesn't work, use "A plugin doesn't work in DSH" instead. For a vulnerability, see [SECURITY.md](https://github.com/kirkchinese/harness-forge/blob/main/SECURITY.md); don't report it here.
+        某个插件不能用，请用「插件在 DSH 里不能用」。安全漏洞请看 [SECURITY.md](https://github.com/kirkchinese/harness-forge/blob/main/SECURITY.md)，不要在这里报告。
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened / 发生了什么
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. Open Harness Forge › Migrated
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected / 期望的效果
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics / 诊断
+      description: "The text under **More › Diagnostics**, and any error from DSH's log. / **更多 › 诊断** 里的文字，以及 DSH 日志里的错误。"
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: DSH and Harness Forge versions / DSH 和 Harness Forge 版本
+      placeholder: "DSH 0.2.2-rc.5, Harness Forge 0.5.1"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS / 操作系统
+    validations:
+      required: true

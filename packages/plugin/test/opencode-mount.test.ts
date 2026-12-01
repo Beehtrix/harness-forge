@@ -93,4 +93,22 @@ describe('mounting an OpenCode plugin', () => {
     expect(core.hosts.size).toBe(0)
     expect(core.waiting.size).toBe(0)
   })
+
+  it.skipIf(process.platform === 'win32')('starts the host without the credentials in DSH\'s environment', async () => {
+    vi.stubEnv('FOO_API_KEY', 'leak-foo')
+    vi.stubEnv('DSH_TOKEN', 'leak-dsh')
+    vi.stubEnv('GITHUB_TOKEN', 'leak-github')
+    try {
+      const { root, mounter } = setup()
+      fakeBun.path = join(root, 'bun')
+      writeFileSync(fakeBun.path, '#!/bin/sh\nenv > "$(dirname "$0")/env"\nexit 1\n')
+      chmodSync(fakeBun.path, 0o755)
+      await expect(mounter.mount(component, plugin(root))).rejects.toThrow(/exited with 1/u)
+      const names = readFileSync(join(root, 'env'), 'utf8').split('\n').map(line => line.split('=')[0])
+      expect(names).toContain('HF_OC_KEY')
+      expect(names.filter(name => ['FOO_API_KEY', 'DSH_TOKEN', 'GITHUB_TOKEN', 'NODE_PATH'].includes(name ?? ''))).toEqual([])
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
 })

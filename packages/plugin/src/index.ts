@@ -141,10 +141,13 @@ function harnessCommand(service: HarnessForge, workbench: Workbench): CommandDef
           }
         }
         case 'remove': {
-          if (rest.length === 0) return { kind: 'error', text: 'usage: /harness remove <plugin-id>' }
-          return await service.uninstall(rest)
-            ? { kind: 'success', text: `Removed ${rest}.` }
-            : { kind: 'error', text: `No installed plugin with id ${rest}.` }
+          // `--keep-data` keeps its data directory, as `claude plugin uninstall --keep-data` does.
+          const keepData = /(?:^|\s)--keep-data(?=\s|$)/u.test(rest)
+          const id = rest.replace(/(?:^|\s)--keep-data(?=\s|$)/gu, ' ').trim()
+          if (id.length === 0) return { kind: 'error', text: 'usage: /harness remove <plugin-id> [--keep-data]' }
+          return await service.uninstall(id, { keepData })
+            ? { kind: 'success', text: `Removed ${id}${keepData ? ', keeping its data' : ' and its data'}.` }
+            : { kind: 'error', text: `No installed plugin with id ${id}.` }
         }
         case 'login': {
           const mcp = service.lookup('mcp')
@@ -255,7 +258,7 @@ function statusText(service: HarnessForge, workbench: Workbench): string {
     `installed plugins: ${records.length}`,
     `skill roots: ${workbench.listSkillRoots().length}`,
     ...(pending.length > 0 ? [`waiting for sign-in: ${pending.join(', ')} (run /harness login <server>)`] : []),
-    'subcommands: status, list, scan <path>, plan <path>, import <path>, undo <receipt>, remove <id>, roots, login [server]',
+    'subcommands: status, list, scan <path>, plan <path>, import <path>, undo <receipt>, remove <id> [--keep-data], roots, login [server]',
   ].join('\n')
 }
 

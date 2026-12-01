@@ -19,10 +19,21 @@ export function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
 }
 
-export type PartState = 'works' | 'partial' | 'needs-port' | 'unsupported' | 'failed' | 'inactive' | 'off' | 'provided'
-export type ReasonCode = 'events-never-raised' | 'cannot-block' | 'handlers-inert' | 'output-style' | 'experimental-runtime' | 'no-equivalent-ui' | 'not-mapped' | 'hosted-connector' | 'unknown-transport' | 'disabled-in-plugin' | 'disabled-in-config' | 'disabled-in-claude-code' | 'needs-chatgpt-sign-in' | 'run-failed' | 'setup-failed' | 'unreadable' | 'folder-gone' | 'not-followed' | 'row-off' | 'other'
+export type PartState = 'works' | 'partial' | 'needs-port' | 'unsupported' | 'failed' | 'inactive' | 'off' | 'provided' | 'needs-settings' | 'needs-configuration'
+export type ReasonCode = 'events-never-raised' | 'cannot-block' | 'handlers-inert' | 'output-style' | 'experimental-runtime' | 'no-equivalent-ui' | 'not-mapped' | 'hosted-connector' | 'unknown-transport' | 'disabled-in-plugin' | 'disabled-in-config' | 'disabled-in-claude-code' | 'needs-chatgpt-sign-in' | 'run-failed' | 'setup-failed' | 'unreadable' | 'folder-gone' | 'not-followed' | 'row-off' | 'needs-own-settings' | 'hook-server-missing' | 'skill-needs-own-settings' | 'skill-server-missing' | 'host-only-tool' | 'mentions-tools' | 'needs-configuration' | 'other' | 'no-url' | 'no-command' | 'user-config-undeclared'
 /** A dialect id: `claude-code`, `codex`, `opencode`, or a common format such as `agent-skills`. */
 export type Source = string
+
+/**
+ * Why a part is in its state; a `needs-own-settings` reason names the server and the settings that provide it, a
+ * `host-only-tool` reason the tool and the harness that has it.
+ */
+export interface PartReason {
+  readonly code: ReasonCode
+  readonly detail: string
+  readonly settings?: { readonly harness: Source; readonly file: string }
+  readonly harness?: Source
+}
 
 export interface Part {
   readonly id: string
@@ -30,7 +41,9 @@ export interface Part {
   readonly name: string
   readonly state: PartState
   readonly checked: boolean
-  readonly reasons: ReadonlyArray<{ readonly code: ReasonCode; readonly detail: string }>
+  readonly reasons: readonly PartReason[]
+  /** What the person should know that does not change the state: tools a skill mentions that DSH may not have. */
+  readonly notes?: readonly PartReason[]
   readonly portGap?: string
   readonly adapter?: string
   readonly providedBy?: { readonly name: string; readonly adapter?: string }
@@ -57,6 +70,8 @@ export interface Item {
   readonly detached?: { readonly reason: 'uninstalled' | 'switched-off' | 'never-installed' | 'misread'; readonly harness: Source; readonly folderGone: boolean }
   /** The last update its harness made, which the migrated plugin followed. */
   readonly updated?: { readonly harness: Source; readonly from?: string; readonly to?: string; readonly at: string }
+  /** It declares `userConfig` options: how many, and the required ones with no value yet. */
+  readonly config?: { readonly options: number; readonly unset: readonly string[] }
 }
 
 /** How far applying migrated plugins has got (at startup, or after a harness changed some). */
@@ -105,6 +120,8 @@ export const STATE_COLOR: Record<PartState, string> = {
   inactive: 'var(--dsw-alias-label-tertiary)',
   off: 'var(--dsw-alias-label-tertiary)',
   provided: 'var(--dsw-alias-label-tertiary)',
+  'needs-settings': 'var(--dsw-alias-state-warn-primary)',
+  'needs-configuration': 'var(--dsw-alias-state-warn-primary)',
 }
 
 export const STATE_LABEL: Record<PartState, Key> = {
@@ -116,6 +133,8 @@ export const STATE_LABEL: Record<PartState, Key> = {
   inactive: 'stateInactive',
   off: 'stateOff',
   provided: 'stateProvided',
+  'needs-settings': 'stateNeedsSettings',
+  'needs-configuration': 'stateNeedsConfiguration',
 }
 
 export const REASON_LABEL: Record<ReasonCode, Key | undefined> = {
@@ -132,12 +151,22 @@ export const REASON_LABEL: Record<ReasonCode, Key | undefined> = {
   'disabled-in-config': 'reasonDisabledInConfig',
   'disabled-in-claude-code': 'reasonDisabledInClaudeCode',
   'needs-chatgpt-sign-in': 'reasonNeedsChatgptSignIn',
+  'no-url': 'reasonNoUrl',
+  'no-command': 'reasonNoCommand',
+  'user-config-undeclared': 'reasonUserConfigUndeclared',
   'run-failed': 'reasonRunFailed',
   'setup-failed': 'reasonSetupFailed',
   unreadable: 'reasonUnreadable',
   'folder-gone': 'reasonFolderGone',
   'not-followed': 'reasonNotFollowed',
   'row-off': 'reasonRowOff',
+  'needs-own-settings': 'reasonNeedsOwnSettings',
+  'hook-server-missing': 'reasonHookServerMissing',
+  'skill-needs-own-settings': 'reasonSkillNeedsOwnSettings',
+  'skill-server-missing': 'reasonSkillServerMissing',
+  'host-only-tool': 'reasonHostOnlyTool',
+  'mentions-tools': 'noteMentionsTools',
+  'needs-configuration': 'reasonNeedsConfiguration',
   other: undefined,
 }
 
@@ -267,8 +296,11 @@ export function VerdictBar({ item, t }: { item: Item; t: TFn }): JSX.Element {
   )
 }
 
-/** A part's reasons in words, with the specifics in small monospace. */
-export function Reasons({ part, t }: { part: Pick<Part, 'reasons'> & Partial<Pick<Part, 'providedBy'>>; t: TFn }): JSX.Element | null {
+/** Reasons whose specifics are worded into the sentence rather than shown after it. */
+const SENTENCE_REASONS: ReadonlySet<ReasonCode> = new Set(['needs-own-settings', 'hook-server-missing', 'skill-needs-own-settings', 'skill-server-missing', 'host-only-tool', 'mentions-tools'])
+
+/** A part's reasons in words, with the specifics in small monospace; then its notes. */
+export function Reasons({ part, t }: { part: Pick<Part, 'reasons'> & Partial<Pick<Part, 'providedBy' | 'notes'>>; t: TFn }): JSX.Element | null {
   const shown = useText()
   const provider = part.providedBy
   if (provider !== undefined) return (
@@ -277,11 +309,17 @@ export function Reasons({ part, t }: { part: Pick<Part, 'reasons'> & Partial<Pic
       {provider.adapter !== undefined ? ` · ${fill(t('coveredBy'), { name: provider.adapter })}` : ''}
     </div>
   )
-  if (part.reasons.length === 0) return null
+  const notes = part.notes ?? []
+  if (part.reasons.length === 0 && notes.length === 0) return null
   return (
     <>
-      {part.reasons.map((reason, index) => {
+      {[...part.reasons, ...notes].map((reason, index) => {
         const lead = REASON_LABEL[reason.code]
+        // A server or tool is worded into the sentence, with the harness and the file of the settings providing it.
+        if (lead !== undefined && SENTENCE_REASONS.has(reason.code)) {
+          const harness = harnessName(reason.settings?.harness ?? reason.harness ?? '')
+          return <div key={index} className={reason.code === 'mentions-tools' ? 'hf-reason hf-muted' : 'hf-reason'}>{fill(t(lead), { server: reason.detail, tool: reason.detail, tools: reason.detail, harness, file: shown(reason.settings?.file ?? '') })}</div>
+        }
         // A row-off detail names the row, which the screens word themselves; a not-followed one the harness, worded here.
         const detail = reason.code === 'row-off' || reason.code === 'not-followed' ? '' : shown(reason.detail)
         return (

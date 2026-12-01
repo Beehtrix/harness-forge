@@ -4,7 +4,8 @@
  * - `notify`: when a turn of a main conversation completes, Codex runs the
  *   configured program with one more argument, a JSON object
  *   `{ type: "agent-turn-complete", "thread-id", "turn-id", cwd,
- *   "input-messages", "last-assistant-message" }`; so does DSH.
+ *   "input-messages", "last-assistant-message" }`; so does DSH, from DSH's
+ *   scrubbed environment (`shared/child-env.ts`).
  * - the global instructions (`AGENTS.override.md`, else `AGENTS.md`), which
  *   Codex adds to every conversation, as a section of the main system prompt.
  * @module @kirkchinese/harness-forge
@@ -15,6 +16,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { readCodexConfig } from '@kirkchinese/harness-forge-core'
 import { dshService, onDsh, type DshEvent } from '../dsh/host.js'
+import { childBaseEnv } from '../shared/child-env.js'
 
 interface Agent {
   readonly session: {
@@ -47,7 +49,7 @@ export function mountCodexNotify(ctx: Context, codexRoot: string, observe: (ok: 
     }
     const [command = '', ...args] = argv
     try {
-      const child = spawn(command, [...args, JSON.stringify(payload)], { detached: true, stdio: 'ignore', windowsHide: true })
+      const child = spawn(command, [...args, JSON.stringify(payload)], { env: childBaseEnv(), detached: true, stdio: 'ignore', windowsHide: true })
       child.on('error', (error) => { observe(false, `notify could not start: ${error.message}`) })
       child.on('spawn', () => { observe(true, `notify ran after turn ${String(event.data.turn ?? '')}`) })
       child.unref()

@@ -42,11 +42,18 @@ const NOT_STARTED_DETAIL: Readonly<Record<McpNotStartedCode, string>> = {
   'disabled-in-plugin': 'disabled in the plugin',
   'disabled-in-config': 'disabled in config.toml',
   'needs-chatgpt-sign-in': 'needs ChatGPT sign-in, which DSH cannot provide',
+  'no-url': 'declares no URL; Claude Code skips it too (a placeholder for a connector set up later, such as in a Claude app)',
+  'no-command': 'declares the stdio transport but no command to start, so no harness can start it',
+  'unknown-transport': 'declares neither a command nor a URL, so no harness can start it',
+  'user-config-undeclared': 'uses ${user_config.KEY} for options the plugin doesn\'t declare; Claude Code reports this as an error',
 }
+
+/** Codes of servers no harness starts at all, which DSH cannot start either. */
+const UNSUPPORTED_CODES: ReadonlySet<McpNotStartedCode> = new Set(['needs-chatgpt-sign-in', 'no-url', 'no-command', 'unknown-transport', 'user-config-undeclared'])
 
 /** A server that is not started, with the reason `code` says in English. */
 export function notStartedBy(code: McpNotStartedCode): NonNullable<McpComponent['notStarted']> {
-  return { reason: code === 'needs-chatgpt-sign-in' ? 'unsupported' : 'disabled', code, detail: NOT_STARTED_DETAIL[code] }
+  return { reason: UNSUPPORTED_CODES.has(code) ? 'unsupported' : 'disabled', code, detail: NOT_STARTED_DETAIL[code] }
 }
 
 /** Milliseconds in one of Codex's `*_sec` values. */

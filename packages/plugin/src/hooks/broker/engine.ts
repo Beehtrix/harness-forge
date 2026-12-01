@@ -19,6 +19,7 @@ import { foreignResponse, foreignTool, type ForeignTool, type HookDialect } from
 import { dshService, lastTurnOf, planModeActive, presetOfSession } from '../../dsh/host.js'
 import { appendRecord, recordHookInvoked, recordHookResult } from '../../dsh/session-records.js'
 import { isRecord } from './helpers.js'
+import { loggerOf } from '../../shared/util.js'
 import type { AgentLike, HookBrokerHost, HookSource, Occurrence, Ran, SessionLike, SessionState, WorkingDirectoryLike } from './types.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -51,6 +52,8 @@ export class HookEngine {
   readonly ending = new Set<Promise<unknown>>()
   readonly lifetime = new AbortController()
   private readonly onceDone = new Set<string>()
+  /** Parts and servers whose wait for the person's settings was logged (see {@link waitsForSettings}). */
+  private readonly waitingLogged = new Set<string>()
   readonly notifyTimers = new Map<string, NodeJS.Timeout>()
   readonly idleTimers = new Map<string, NodeJS.Timeout>()
 
@@ -121,6 +124,7 @@ export class HookEngine {
             continue
           }
           if (!handlerSupported(occurrence.event, handler.type, source.dialect)) continue
+          if (handler.type === 'mcp_tool' && this.waitsForSettings(source, handler.server, agent)) continue
           if (handler.condition !== undefined) {
             if (!TOOL_EVENTS.has(occurrence.event) || tool === undefined) continue
             if (!conditionMatches(handler.condition, tool, cwd)) continue
@@ -267,6 +271,28 @@ export class HookEngine {
       label,
       ...(tool !== undefined ? { toolName: tool.name } : {}),
     }
+  }
+
+  /**
+   * Whether an `mcp_tool` handler waits for the person's own settings: its server is one they configure (Codex
+   * `config.toml`, Claude Code's user MCP servers), and no server of that name is connected because those settings
+   * are not migrated (or that server is off there). Such a call is skipped, not run and failed: the overview already
+   * says the part needs those settings, worked out from the same facts, and a fault recorded at every Stop would only
+   * bury that under a "run failed" that no bridge fixes. It is written to the log once per part and server, so the
+   * skip is never silent; once the settings are migrated the server is connected and the hook runs, with nothing
+   * else to change. Codex itself lets a hook on a missing server pass without blocking
+   * (https://developers.openai.com/codex/hooks: "Errors, missing servers, and unavailable tools don't block the
+   * operation"), so skipping changes no outcome of the turn.
+   */
+  private waitsForSettings(source: HookSource, server: string, agent: AgentLike | undefined): boolean {
+    const file = source.settingsServers?.get(server)
+    if (file === undefined || this.host.mcpHookServer?.(source.pluginId, server, agent?.session.header.id) !== undefined) return false
+    const key = `${source.componentId}\0${server}`
+    if (!this.waitingLogged.has(key)) {
+      this.waitingLogged.add(key)
+      loggerOf(this.ctx)?.info?.(`harness-forge: hooks of ${source.pluginId} call the MCP server ${server} from your own settings (${file}), which are not migrated; these calls are skipped until they are`)
+    }
+    return true
   }
 
   /** Whether a failed run of this handler blocks the action. */

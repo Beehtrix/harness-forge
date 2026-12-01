@@ -35,19 +35,21 @@
  * pinned: Harness Forge then reaches only {@link PROXY_HOSTS}, the configured
  * npm registry and the hosts the person pasted, through the proxy (CONNECT
  * for https, an absolute URL for http), and git, for a marketplace, only those
- * hosts as well.
+ * hosts as well. A fake-IP DNS proxy (every address of a name in 198.18.0.0/15,
+ * {@link FAKE_IP}) also connects by name, so a marketplace and a redirect are
+ * held to the same hosts there.
  * @module @kirkchinese/harness-forge
  */
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { lookup as dnsLookup } from 'node:dns/promises'
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { request as httpRequest, type IncomingMessage, type RequestOptions } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { BlockList, isIP, type Socket } from 'node:net'
 import { connect as tlsConnect, type TLSSocket } from 'node:tls'
 import { homedir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import {
   dependencyProblem,
@@ -66,7 +68,7 @@ import {
 } from '@kirkchinese/harness-forge-core'
 import { messageOf } from '../../shared/util.js'
 import { npmLaunch } from '../npm.js'
-import { extractTarGz, extractZip, PLUGIN_LIMITS, refuseLinkedManifests, REPOSITORY_LIMITS, treeSize, zipRoot, type TreeLimits } from './archive.js'
+import { extractTarGz, extractZip, PLUGIN_LIMITS, refuseLinkedManifests, REPOSITORY_LIMITS, treeSize, zipRoot, type LinkTable, type TreeLimits } from './archive.js'
 
 /**
  * One HTTP GET: connecting to `address` (checked already) for the URL's host,
@@ -438,6 +440,26 @@ for (const [network, bits] of [
   ['2002::', 16], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
 ] as const) NOT_PUBLIC_V6.addSubnet(network, bits, 'ipv6')
 
+/**
+ * The range fake-IP DNS proxies (mihomo/Clash Meta, sing-box and Surge in TUN mode) answer every name from:
+ * 198.18.0.0/15, set aside for benchmarking network devices (RFC 2544, https://www.rfc-editor.org/rfc/rfc2544#appendix-C.2.2;
+ * RFC 6890 lists it "Globally Reachable: False") and so never a host on the public internet. The proxy takes the
+ * connection to such an address and makes its own by the name it gave the address for: as with an explicit proxy,
+ * the name, not the address, says where it goes, and a name the proxy sends DIRECT may reach this computer's network.
+ */
+const FAKE_IP = new BlockList()
+FAKE_IP.addSubnet('198.18.0.0', 15, 'ipv4')
+
+/** Whether an address is in the fake-IP range ({@link FAKE_IP}). */
+export function isFakeIpAddress(address: string): boolean {
+  return isIP(address) === 4 && FAKE_IP.check(address, 'ipv4')
+}
+
+/** The name Diagnostics resolves to tell whether DNS answers with fake addresses: the host every fetch reaches first. */
+const FAKE_IP_PROBE_HOST = 'github.com'
+/** How long Diagnostics waits for that answer. */
+const FAKE_IP_PROBE_MS = 3_000
+
 /** Whether an IP address is on the public internet. */
 export function isPublicAddress(address: string): boolean {
   const family = isIP(address)
@@ -507,6 +529,70 @@ export interface Checkout {
   /** The repository root, as checked out. */
   readonly dir: string
   readonly sha: string
+  /** The repository's links, read from its tree: none of them is on disk (see {@link recordGitLinks}). */
+  readonly links: LinkTable
+}
+
+/**
+ * Where a checkout keeps its links, by path in the repository: in its `.git` folder, which no copy takes. A
+ * checkout made before links were kept has none, and its links (if any) are read from the file system.
+ */
+const LINK_TABLE = ['.git', 'harness-forge-links.json'] as const
+/**
+ * The longest link target read from a stub: Linux's `PATH_MAX` (4096 bytes, limits.h), longer than any path the
+ * other systems resolve. A longer file is no link git wrote.
+ */
+const LINK_TARGET_BYTES = 4096
+/** git's mode for a symbolic link in a tree (gitformat-index(5): "binary 1010 (symbolic link)"). */
+const GIT_LINK_MODE = '120000'
+
+function writeLinkTable(dir: string, links: ReadonlyMap<string, string>): LinkTable {
+  mkdirSync(join(dir, LINK_TABLE[0]), { recursive: true })
+  writeJson(join(dir, ...LINK_TABLE), Object.fromEntries(links))
+  return new Map([...links].map(([path, target]) => [resolve(dir, ...path.split('/')), target]))
+}
+
+/** The links a checkout keeps (see {@link LINK_TABLE}), by absolute path. */
+export function readLinkTable(dir: string): LinkTable {
+  let data: unknown
+  try {
+    data = JSON.parse(readFileSync(join(dir, ...LINK_TABLE), 'utf8'))
+  } catch {
+    return new Map()
+  }
+  if (!isRecord(data)) return new Map()
+  return new Map(Object.entries(data).flatMap(([path, target]) => typeof target === 'string' ? [[resolve(dir, ...path.split('/')), target] as const] : []))
+}
+
+/**
+ * Take a checkout's links out of it, by its tree (`git ls-tree -r -z`, mode {@link GIT_LINK_MODE}): each link
+ * git wrote is read (a `core.symlinks=false` text file holding the target, or a real link) and removed, and the
+ * table of them kept in the checkout's `.git` folder. The checkout then holds no link on any platform, and
+ * {@link copyTree} copies them from the table the same way everywhere. Links outside a sparse checkout are not
+ * on disk and not kept.
+ */
+export function recordGitLinks(dir: string, lsTree: string): LinkTable {
+  const links = new Map<string, string>()
+  for (const record of lsTree.split('\0')) {
+    const tab = record.indexOf('\t')
+    if (tab < 0 || !record.startsWith(`${GIT_LINK_MODE} `)) continue
+    const path = record.slice(tab + 1)
+    const absolute = resolve(dir, ...path.split('/'))
+    if (!isInside(dir, absolute) || absolute === resolve(dir)) continue
+    let stat
+    try {
+      stat = lstatSync(absolute)
+    } catch {
+      continue
+    }
+    let target: string
+    if (stat.isSymbolicLink()) target = readlinkSync(absolute)
+    else if (stat.isFile() && stat.size <= LINK_TARGET_BYTES) target = readFileSync(absolute, 'utf8')
+    else throw new HarnessError('fetch-failed', `git wrote the link ${path} as something that is not one`)
+    rmSync(absolute, { force: true })
+    links.set(path, target)
+  }
+  return writeLinkTable(dir, links)
 }
 
 /** One npm package version as its registry describes it. */
@@ -559,6 +645,33 @@ export class RemoteFetcher {
     throw new HarnessError('fetch-failed', `behind a proxy, Harness Forge reaches only GitHub, npm's registry, your npm registry and the sources you paste, not ${bare}`, {
       suggestion: `If you trust ${bare}, paste that source yourself, or add it to NO_PROXY if it can be reached directly.`,
     })
+  }
+
+  /**
+   * How this computer reaches the network, for Diagnostics: whether a proxy is set in the environment, and
+   * whether DNS answers with a fake-IP proxy's addresses ({@link FAKE_IP}). Never fails; an answer that does not
+   * come within {@link FAKE_IP_PROBE_MS} counts as none.
+   */
+  async network(): Promise<{ readonly proxy: boolean; readonly fakeIpDns: boolean }> {
+    let proxy: boolean
+    try {
+      proxy = proxyFor(new URL(`https://${FAKE_IP_PROBE_HOST}/`)) !== undefined
+    } catch {
+      // A proxy setting that cannot be read is still one.
+      proxy = true
+    }
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const addresses = await Promise.race([
+        this.deps.lookup(FAKE_IP_PROBE_HOST),
+        new Promise<readonly string[]>((resolvePromise) => { timer = setTimeout(() => { resolvePromise([]) }, FAKE_IP_PROBE_MS) }),
+      ])
+      return { proxy, fakeIpDns: addresses.length > 0 && addresses.every(isFakeIpAddress) }
+    } catch {
+      return { proxy, fakeIpDns: false }
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /** The same operation on another's say-so (an entry of a marketplace being read). */
@@ -622,12 +735,28 @@ export class RemoteFetcher {
 
   /**
    * The addresses of a host, refused (with `checked`) when any of them is not
-   * on the public internet or the name does not resolve.
+   * on the public internet or the name does not resolve. A name every address
+   * of which is a fake-IP proxy's ({@link FAKE_IP}) is reached through that
+   * proxy, by name: it is held to the hosts an explicit proxy may reach
+   * ({@link allowProxied}, for `url`), and its addresses are used as they are,
+   * since the proxy is what they lead to. Mixed answers, and an address in that
+   * range written as such, are refused as any other non-public address.
    */
-  async addresses(host: string, context: FetchContext, checked: boolean): Promise<readonly string[]> {
+  async addresses(host: string, context: FetchContext, checked: boolean, url?: URL): Promise<readonly string[]> {
     const bare = host.replace(/^\[|\]$/gu, '')
-    const addresses = isIP(bare) !== 0 ? [bare] : await this.resolveHost(bare, context)
+    const literal = isIP(bare) !== 0
+    const addresses = literal ? [bare] : await this.resolveHost(bare, context)
     if (addresses.length === 0) throw new HarnessError('fetch-failed', `${bare} does not resolve`)
+    if (checked && !literal && addresses.every(isFakeIpAddress)) {
+      try {
+        this.allowProxied(url ?? new URL(`https://${bare}/`), context)
+      } catch {
+        throw new HarnessError('fetch-failed', `${bare} resolves to ${addresses[0]!}, a fake-IP DNS proxy's address (198.18.0.0/15): through such a proxy, a marketplace or a redirect may send Harness Forge only to GitHub, npm's registry and your npm registry, not ${bare}`, {
+          suggestion: `If you trust ${bare}, paste that source yourself, or add a DIRECT rule for it to the proxy (fake-ip-filter) or to NO_PROXY so it resolves to its real address.`,
+        })
+      }
+      return addresses
+    }
     const local = checked ? addresses.find(address => !isPublicAddress(address)) : undefined
     if (local !== undefined) {
       throw new HarnessError('fetch-failed', `a marketplace or a redirect may not send Harness Forge to ${bare} (${local}): that address is on this computer or a local network`, {
@@ -667,7 +796,7 @@ export class RemoteFetcher {
         this.allowProxied(current, context)
         target = { proxy: proxy.href }
       } else {
-        const [address] = await this.addresses(current.hostname, context, context.trust === 'marketplace' || hop > 0)
+        const [address] = await this.addresses(current.hostname, context, context.trust === 'marketplace' || hop > 0, current)
         target = { address: address!, family: isIP(address!) === 6 ? 6 : 4 }
       }
       let response: Response
@@ -831,6 +960,10 @@ export class RemoteFetcher {
       'core.askPass=',
       'init.defaultBranch=main',
       'advice.detachedHead=false',
+      // Links are written as text files holding their target ("If false, symbolic links are checked out as small
+      // plain files that contain the link text", https://git-scm.com/docs/git-config#Documentation/git-config.txt-coresymlinks),
+      // as on Windows without the privilege to make links, and read back by recordGitLinks: the same on every platform.
+      'core.symlinks=false',
     ]
     const proxy = parsed !== undefined && (transport === 'https' || transport === 'http') ? proxyFor(parsed) : undefined
     // The route Harness Forge chose; through the child's environment, so a proxy password never sits in its arguments.
@@ -852,7 +985,7 @@ export class RemoteFetcher {
       if (parsed === undefined || parsed.username.length > 0 || parsed.password.length > 0) throw new HarnessError('unsupported-source', 'a marketplace entry may not carry credentials in its URL')
       const host = parsed.hostname.replace(/^\[|\]$/gu, '')
       if (proxy === undefined) {
-        const addresses = await this.addresses(host, context, true)
+        const addresses = await this.addresses(host, context, true, parsed)
         // curl connects to the addresses checked, not to a second answer from the resolver.
         if (isIP(host) === 0) options.push(`http.curloptResolve=${host}:${parsed.port || '443'}:${addresses.map(address => isIP(address) === 6 ? `[${address}]` : address).join(',')}`)
       }
@@ -917,7 +1050,7 @@ export class RemoteFetcher {
     if (wanted !== undefined && !isFullSha(wanted)) throw new HarnessError('unsupported-source', `not a full commit SHA: ${wanted}`)
     if (spec.ref !== undefined && !isValidRef(spec.ref)) throw new HarnessError('unsupported-source', `not a branch or tag name git accepts: ${spec.ref}`)
     const keyDir = this.cacheDir(spec)
-    if (wanted !== undefined && existsSync(join(keyDir, wanted))) return { dir: join(keyDir, wanted), sha: wanted }
+    if (wanted !== undefined && existsSync(join(keyDir, wanted))) return { dir: join(keyDir, wanted), sha: wanted, links: readLinkTable(join(keyDir, wanted)) }
     const git = await this.gitFor(spec.url, context)
     if (!git.use && spec.github === undefined) throw this.gitRequired(spec, git.why)
     const tmp = temporary(keyDir)
@@ -927,7 +1060,7 @@ export class RemoteFetcher {
       const dir = join(keyDir, resolved)
       if (existsSync(dir)) rmSync(tmp, { recursive: true, force: true })
       else renameSync(tmp, dir)
-      return { dir, sha: resolved }
+      return { dir, sha: resolved, links: readLinkTable(dir) }
     } catch (error: unknown) {
       rmSync(tmp, { recursive: true, force: true })
       throw error
@@ -956,7 +1089,9 @@ export class RemoteFetcher {
       if (!isFullSha(head)) throw new HarnessError('fetch-failed', `git did not name the commit fetched from ${shown(spec.url)}`)
       if (sha !== undefined && head !== sha) throw new HarnessError('fetch-failed', `${shown(spec.url)} answered commit ${head.slice(0, 12)} for ${sha.slice(0, 12)}`)
       await git(['checkout', '--quiet', '--detach', head])
+      const tree = await git(['ls-tree', '-r', '-z', '--full-tree', head, ...(spec.subpath !== undefined ? ['--', spec.subpath] : [])], this.limits.lookupMs)
       rmSync(join(dir, '.git'), { recursive: true, force: true })
+      recordGitLinks(dir, tree)
       return head
     } catch (error: unknown) {
       if (error instanceof HarnessError) throw error
@@ -967,7 +1102,10 @@ export class RemoteFetcher {
   private async tarballCheckout(spec: GitSpec, sha: string | undefined, dir: string, context: FetchContext): Promise<string> {
     const { owner, repo } = spec.github!
     const archive = await this.download(githubTarball(owner, repo, sha ?? spec.ref ?? 'HEAD'), this.limits.archiveBytes, this.limits.fetchMs, context)
-    const { commit } = await extractTarGz(archive, dir, { strip: 1, limits: this.limits.tree, signal: context.signal })
+    const links = new Map<string, string>()
+    const { commit } = await extractTarGz(archive, dir, { strip: 1, limits: this.limits.tree, signal: context.signal, links })
+    // GitHub's archive keeps links as tar links: kept as git's are, so a copy is the same either way.
+    writeLinkTable(dir, links)
     if (sha !== undefined && commit !== undefined && commit !== sha) throw new HarnessError('fetch-failed', `the GitHub archive of ${owner}/${repo} is commit ${commit.slice(0, 12)}, not ${sha.slice(0, 12)}`)
     const resolved = commit ?? sha
     if (resolved === undefined) throw new HarnessError('fetch-failed', `the GitHub archive of ${owner}/${repo} does not name its commit`)
@@ -1092,14 +1230,17 @@ export class RemoteFetcher {
     return { root: zipRoot(dest), digest }
   }
 
-  /** A directory inside `root`, or a failure naming the path that leaves it. */
-  static inside(root: string, path: string | undefined): string {
+  /** A directory inside `root`, or a failure naming the path that leaves it; `links`: the checkout's (see {@link Checkout}). */
+  static inside(root: string, path: string | undefined, links?: LinkTable): string {
     const target = path === undefined ? resolve(root) : resolve(root, path)
     if (target !== resolve(root) && !isInside(root, target)) throw new HarnessError('path-escape', `the plugin path leaves its repository: ${path ?? ''}`)
+    for (let at = target; at !== resolve(root) && isInside(root, at); at = dirname(at)) {
+      if (links?.has(at) === true) throw new HarnessError('path-escape', `the plugin path is a link or reached through one: ${path ?? '.'}`)
+    }
     if (!existsSync(target)) throw new HarnessError('manifest-not-found', `the repository has no ${path ?? ''} directory`)
     // Reached through no link: its real path is where its path says.
     if (!lstatSync(target).isDirectory() || relative(realpathSync(root), realpathSync(target)) !== relative(resolve(root), target)) throw new HarnessError('path-escape', `the plugin path is a link or reached through one: ${path ?? '.'}`)
-    refuseLinkedManifests(target)
+    refuseLinkedManifests(target, links)
     return target
   }
 }

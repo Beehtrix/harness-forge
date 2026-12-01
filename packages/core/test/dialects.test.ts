@@ -56,6 +56,7 @@ describe('dialect registry', () => {
   it('lets a community dialect claim a folder through the same interface', () => {
     const root = tempRoot()
     write(join(root, 'ext', 'toy-extension.json'), JSON.stringify({ name: 'toy' }))
+    write(join(root, 'ext', '.mcp.json'), JSON.stringify({ mcpServers: { toy: { command: 'toy-server' } } }))
     const toy: Dialect = {
       id: 'toy',
       label: 'Toy',

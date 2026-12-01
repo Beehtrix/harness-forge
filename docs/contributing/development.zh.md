@@ -32,6 +32,10 @@ pnpm --filter @kirkchinese/harness-forge test -- hooks   # 文件名含 "hooks" 
 
 CI（[`ci.yml`](../../.github/workflows/ci.yml)）在 Linux、Windows、macOS 上运行这些命令。
 
+**单元测试从不启动包启动器。** 启动器会下载并运行第三方代码，测试一旦走到它，就是在真的运行插件。每个 Vitest 配置都把 [`scripts/launcher-tripwire.mjs`](../../scripts/launcher-tripwire.mjs) 列为全局 setup：它把 `npx`、`uvx`、`uv`、`bunx`、`pipx`、`docker`、`pnpm`、`yarn`、`npm`、`bun`、`deno` 的桩程序放到 PATH 最前面，每个桩只记录参数、以 127 退出，什么都不运行；只要有桩被调用，整次运行在结束时失败并列出这些调用（Workbench 查找 Bun 用的 `bun --version` 除外）。请给测试一个桩程序。确实需要真程序的测试（例如 Forge 自己对本地仓库运行的 `npm install`），通过 `packages/plugin/test/launchers.ts` 里的 `realLauncher` 或 `useRealLauncher` 显式取得。OpenCode 运行时测试需要真的 Bun（`BUN_PATH`、`~/.bun/bin` 或 PATH），没有时跳过。
+
+**单元测试不在临时目录里留下任何东西。** [`scripts/test-tmpdir.mjs`](../../scripts/test-tmpdir.mjs) 同样是每个 Vitest 配置的全局 setup：它把 `TMPDIR`（Windows 上还有 `TEMP` 和 `TMP`）指向本次运行自己的目录，运行结束时整个删除。这样，即使测试或它所在的 worker 在自己清理之前就结束了，用 `mkdtempSync(join(tmpdir(), …))` 建的目录也会被删掉。测试仍应自己删除建的东西，运行目录只是兜底。
+
 ## 端到端测试
 
 ```sh
@@ -40,6 +44,33 @@ pnpm e2e hook       # 名字含 "hook" 的检查
 ```
 
 它在沙箱里（独立的 `DSH_HOME` 和 `HOME`，不碰你真实的设置）启动 `PATH` 上的 `dsh`，安装打包好的插件，用脚本化的模型和仓库内的测试夹具驱动无界面会话：不需要模型密钥，也不下载第三方插件。检查项包括技能、命令、智能体、hook、MCP、`~/.claude` 设置、Codex 插件、指令文件和会话导入。CI（[`e2e.yml`](../../.github/workflows/e2e.yml)）在 DSH 0.2.2-rc.5 和 0.2.2-rc.3 上运行。选项和排查方法见 [`packages/testkit`](../../packages/testkit/README.md)。
+
+## 真实插件语料检查
+
+```sh
+pnpm build
+node scripts/corpus-check.mjs                     # 对所有插件做静态检查
+node scripts/corpus-check.mjs --sandbox           # 另外启动白名单插件的 MCP 服务器
+node scripts/corpus-check.mjs --external none --source chrome-devtools   # 快速：只看一个来源，不拉其他仓库
+```
+
+我们自己写的测试夹具碰不到真实世界的目录结构。这个检查用 Forge 自己的拉取代码读取 Forge 默认市场（`DEFAULT_MARKETPLACES`）和 [`scripts/corpus-check/sources.json`](../../scripts/corpus-check/sources.json) 里仓库的插件，按它们自带清单的每种方言分别扫描，检查能抓住一整类问题的不变量。逻辑在 [`checks.ts`](../../scripts/corpus-check/checks.ts)，单元测试在 testkit 里；方言提供哪些变量取自被检查构建自己的运行时表（`plugin-environment.ts`）。
+
+| Id | 抓什么 | 来自哪类问题 |
+| --- | --- | --- |
+| `duplicate-server` | 同一插件里声明名相同、或启动同一命令/URL 的两个 MCP 部件 | Claude 插件的 `mcp.json` 和 `.mcp.json` 都被挂载，名字带哈希后缀 |
+| `foreign-file` | 部件来自方言不读的文件（目前是 Claude Code 文档列出的那一套） | Claude 插件读了 `mcp.json`；平铺的 `.md` 被当成技能；市场根目录条目没列出的技能 |
+| `unknown-variable` | 别的 harness 提供的 `${VAR}`、未声明的 `user_config` 键、Forge 原样留下的变量；环境变量只作信息 | Claude `.mcp.json` 里的 `${PLUGIN_DATA}` |
+| `scan-runtime-agree` | 扫描和 hook 解析器读出的事件/处理器类型不同；计划挂载但配置构建器拒绝的 MCP 部件；两个部件撞同一服务器名 | Codex 内联 hook 被扫描器和运行时解析得不一样 |
+| `lossless-json` | 扫描结果或计划不是无损 JSON（模型工具就是这样返回的） | 带 `undefined` 的结果让模型工具出错 |
+| `data-dir-ready` | （`--sandbox`）引用数据目录的服务器启动时目录还不存在；同时启动服务器并数工具 | `npx --prefix ${CLAUDE_PLUGIN_DATA}` 报 ENOENT |
+| `zero-components` | 插件读出来什么都没有（失败），或内容摘要一个文件都没算（信息） | 只有根目录 `SKILL.md` 的仓库被读成空（Humanizer-zh） |
+| `root-skill` | 根目录有 `SKILL.md` 却没有技能部件读它 | 同上 |
+| `dropped-link` | Forge 复制拉取的插件时丢掉了指向插件内部的链接（Claude Code 只拒绝指向插件外的链接） | `skills/<name>/SKILL.md` 链接到根目录 `SKILL.md`，插件被读成空（browser-harness） |
+| `host-tool-mention` | （信息）技能让模型调用既不是 DSH 也不是插件自己的工具 | Codex 技能调用 `create_spaces_artifact` |
+| `scan-error` | 暂存、扫描或制定计划时的任何异常 | — |
+
+真实使用中发现的新一类问题，就在这里加一个不变量、在这张表加一行。`--sandbox` 只启动 `sources.json` 白名单里插件的 MCP 服务器：临时 HOME、DSH_HOME 和数据目录，有超时，结束后杀掉整个进程组。`--packages <dir>` 检查另一个构建；`--compare <dir>` 再用那个构建读一遍所有插件，列出部件有变化的插件并按原因分组，用来审查扫描器改动；`--pins <pins.json>` 重扫某次运行记录下的提交。所有东西缓存在临时目录（`--cache`）；报告是 `<cache>/report`（`--out`）下的 `corpus-report.json` 和 `corpus-report.md`。只有加 `--strict` 才以非零退出，信息类发现从不导致失败。CI（[`corpus.yml`](../../.github/workflows/corpus.yml)）每周和手动运行静态检查，从不在 pull request 上运行，并上传报告。
 
 ## 在自己的 DSH 里试用
 

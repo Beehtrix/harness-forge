@@ -9,6 +9,7 @@ import { call, CallError } from './typert.js'
 import { displayText, HomeContext, usePath, useText } from './paths.js'
 import { fill, harnessName, messageOf, mountLabel, Notice, ROW_TITLE, type Source, type TFn } from './shared.js'
 import { ChatImportOffer, ChatImportProvided, useSessionImport } from './chat-import.js'
+import { retryMessage, type RetryResult } from './migrated.js'
 
 export interface SessionView {
   readonly source: Source
@@ -455,9 +456,11 @@ interface Diagnostics {
   readonly hookShell: { readonly bash: string | null; readonly powershell: string }
   readonly bun?: string | null
   readonly versions?: { readonly forge: string | null; readonly dsh: string | null; readonly node: string }
-  readonly failedMounts: ReadonlyArray<{ readonly pluginId: string; readonly plugin?: string; readonly kind: string; readonly name: string; readonly events?: readonly string[]; readonly error: string }>
+  readonly failedMounts: ReadonlyArray<{ readonly pluginId: string; readonly plugin?: string; readonly kind: string; readonly name: string; readonly events?: readonly string[]; readonly error: string; readonly componentId?: string; readonly retryable?: true }>
   /** Harness Forge's own parts (`faults`) and the migrated parts (`failedMounts`), counted apart. */
   readonly summary?: { readonly ok: boolean; readonly faults: number; readonly failedMounts: number }
+  /** How this computer reaches the network: an explicit proxy, or a fake-IP DNS proxy. */
+  readonly network?: { readonly proxy: boolean; readonly fakeIpDns: boolean }
   readonly [key: string]: unknown
 }
 
@@ -495,6 +498,22 @@ export function DiagnosticsScreen({ t }: { t: TFn }): JSX.Element {
   useEffect(() => { void run() }, [run])
 
   const rowName = (row: string): string => (ROW_TITLE[row] !== undefined ? t(ROW_TITLE[row]) : row)
+  const [notice, setNotice] = useState<string | undefined>(undefined)
+
+  // Mount a part that failed to start again, then read the diagnostics again.
+  const retry = async (pluginId: string, componentId: string, name: string): Promise<void> => {
+    setBusy(true)
+    setError(undefined)
+    setNotice(undefined)
+    try {
+      setNotice(retryMessage(await call<RetryResult>('retryPart', { pluginId, componentId }), name, t))
+    } catch (cause: unknown) {
+      setError(messageOf(cause))
+    } finally {
+      setBusy(false)
+    }
+    await run()
+  }
 
   return (
     <div>
@@ -503,6 +522,7 @@ export function DiagnosticsScreen({ t }: { t: TFn }): JSX.Element {
         <button className="hf-btn" disabled={busy} onClick={() => { void run() }}>{busy ? t('diagChecking') : t('diagRun')}</button>
       </div>
       {error !== undefined ? <Notice kind="error">{error}</Notice> : null}
+      {notice !== undefined ? <Notice>{notice}</Notice> : null}
       {value === undefined ? null : (
         <>
           <section className="hf-section" style={{ marginTop: 16 }}>
@@ -523,6 +543,9 @@ export function DiagnosticsScreen({ t }: { t: TFn }): JSX.Element {
                 {value.failedMounts.map((mount, index) => (
                   <div key={index} className="hf-reason">
                     <strong>{mount.plugin ?? mount.pluginId}</strong> · {mountLabel(mount, t)}
+                    {mount.retryable === true && mount.componentId !== undefined
+                      ? <> <button className="hf-btn" disabled={busy} onClick={() => { void retry(mount.pluginId, mount.componentId!, mount.name) }}>{t('retry')}</button></>
+                      : null}
                     {mount.error.length > 0 ? <div className="hf-code">{shownText(mount.error)}</div> : null}
                   </div>
                 ))}
@@ -534,6 +557,7 @@ export function DiagnosticsScreen({ t }: { t: TFn }): JSX.Element {
               <dt>{t('diagBash')}</dt><dd>{value.hookShell.bash === null ? t('diagMissing') : shown(value.hookShell.bash)}</dd>
               <dt>{t('diagPowershell')}</dt><dd>{shown(value.hookShell.powershell)}</dd>
               {value.bun !== undefined ? <><dt>{t('diagBun')}</dt><dd>{value.bun === null ? t('diagBunMissing') : shown(value.bun)}</dd></> : null}
+              {value.network?.fakeIpDns === true ? <><dt>{t('diagNetwork')}</dt><dd>{t('diagFakeIpDns')}</dd></> : null}
             </dl>
           </section>
           {value.versions !== undefined ? (

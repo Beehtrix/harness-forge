@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { codexHome, type ForeignPlugin, type McpComponent } from '@kirkchinese/harness-forge-core'
 import type { Mounter, MountRequest } from '../src/forge/contract.js'
-import { harnessVariables, mcpClientConfig, mcpServerName, mountMcp, type RemoteMcpHost } from '../src/mcp/mount.js'
+import { mcpClientConfig, mcpServerName, mountMcp, type RemoteMcpHost } from '../src/mcp/mount.js'
 import { mcpToolPolicy } from '../src/mcp/policy.js'
 import { McpAuthStore } from '../src/mcp/auth.js'
 import { HarnessForge } from '../src/forge/service.js'
@@ -40,11 +40,17 @@ const codeReview = component({
 
 describe('Codex-provided variables', () => {
   it('gives a Codex plugin server the Node.js running DSH and the Codex home, and nothing to other plugins', () => {
-    expect(harnessVariables({ source: 'codex' })).toEqual({ CODEX_HOME: codexHome(), CODEX_MCP_NODE_PATH: process.execPath })
-    expect(harnessVariables({ source: 'claude-code' })).toEqual({})
-    const config = mcpClientConfig(codeReview, 'code-review', { ...vars, provided: harnessVariables({ source: 'codex' }) })
+    const config = mcpClientConfig(codeReview, 'code-review', { ...vars, dialect: 'codex' })
     expect(config['env']).toMatchObject({ CODEX_MCP_NODE_PATH: process.execPath, CODEX_HOME: codexHome() })
     expect(config['cwd']).toBe(ROOT)
+    // Another plugin's `${CODEX_HOME}` reads only the environment.
+    const before = process.env['CODEX_HOME']
+    delete process.env['CODEX_HOME']
+    try {
+      expect(mcpClientConfig(component({ command: 'node', env: { HOME_OF: '${CODEX_HOME:-unset}' } }), 'demo', vars)['env']).toMatchObject({ HOME_OF: 'unset' })
+    } finally {
+      if (before !== undefined) process.env['CODEX_HOME'] = before
+    }
   })
 
   it('refuses to start a server whose command needs a variable nothing sets, instead of running an empty program', () => {
@@ -95,9 +101,11 @@ describe('Codex tool filters and approval modes', () => {
     const catalog = { async addMcpServer(server: Record<string, unknown>) { added.push(server); return async () => {} } }
     const ctx = { get: (name: string) => name === 'capabilityCatalogServers' ? catalog : undefined }
     const host: RemoteMcpHost = { auth: new McpAuthStore(join(tempDir(), 'auth')), onState() {} }
-    await mountMcp(ctx as unknown as Context, component({ ...filtered, command: 'node', toolTimeoutMs: 5000, startupTimeoutMs: 3000 }), 'app', vars, host)
+    const root = tempDir()
+    const live = { pluginRoot: root, dataDir: join(root, 'data') }
+    await mountMcp(ctx as unknown as Context, component({ ...filtered, command: 'node', toolTimeoutMs: 5000, startupTimeoutMs: 3000 }), 'app', live, host)
     expect(added[0]).toMatchObject({ allowTools: ['create_thread', 'automation_update', 'read'], denyTools: ['automation_update'], callTimeoutMs: 5000, discoveryTimeoutMs: 3000 })
-    await mountMcp(ctx as unknown as Context, component({ command: 'node', enabledTools: [] }), 'none', vars, host)
+    await mountMcp(ctx as unknown as Context, component({ command: 'node', enabledTools: [] }), 'none', live, host)
     expect(added[1]).toMatchObject({ allowTools: [], denyTools: ['*'] })
   })
 

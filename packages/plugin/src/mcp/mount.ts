@@ -12,11 +12,17 @@ import { existsSync, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ForeignPlugin, McpComponent } from '@kirkchinese/harness-forge-core'
-import { codexHome, contentPath, LEADS_TO_SHARE, shortHash, stripAround } from '@kirkchinese/harness-forge-core'
+import { contentPath, LEADS_TO_SHARE, shortHash, stripAround } from '@kirkchinese/harness-forge-core'
+import { ensureDataFor, environmentDialect, expandField, exportedEnvironment, partContract, type EnvironmentDialect, type PartField, type PartPlaces } from '../shared/plugin-environment.js'
 import type { McpAuthStore } from './auth.js'
 import { RemoteMcp, type RemoteMcpState } from './remote.js'
 import { composedCatalog, mountInCatalog } from './catalog.js'
 import { DEFAULT_TOOL_CALL_TIMEOUT_MS } from './policy.js'
+import { preflight, startProbes, type StartProbes } from './startup.js'
+import { messageOf } from '../shared/util.js'
+import { effectiveValues, userConfigOptions } from '../shared/user-config.js'
+
+export { pluginDataDir } from '../shared/plugin-environment.js'
 
 /** One mounted MCP server. */
 export interface McpMount {
@@ -60,30 +66,33 @@ export class UnsupportedMcpTransportError extends Error {
 /** How long a server may take to connect and list its tools when its configuration does not say. */
 const READY_TIMEOUT_MS = 120_000
 
-/** Variables a plugin's MCP configuration may reference. */
+/** Where a plugin's MCP server lives and runs, and the harness whose environment it gets. */
 export interface McpVariables {
   readonly pluginRoot: string
   readonly dataDir: string
+  /** The project the server works for; Claude Code exports it as `CLAUDE_PROJECT_DIR`. */
+  readonly projectDir?: string
+  /** The environment its harness documents (see `plugin-environment.ts`); Claude Code's when absent. */
+  readonly dialect?: EnvironmentDialect
   /** The `env` of imported harness settings: servers inherit it, `${VAR}` reads it. */
   readonly env?: Readonly<Record<string, string>>
-  /**
-   * Variables the foreign harness itself sets for its servers, read by
-   * `${VAR}` when neither the settings nor the environment set them; see
-   * {@link harnessVariables}.
-   */
-  readonly provided?: Readonly<Record<string, string>>
+  /** The plugin's `userConfig` values as text, for `${user_config.KEY}` (see `shared/user-config.ts`). */
+  readonly options?: Readonly<Record<string, string>>
 }
 
 /**
- * The variables a harness provides to its plugins' MCP servers. Codex sets
- * `CODEX_HOME` (its configuration directory) and, for plugin servers,
- * `CODEX_MCP_NODE_PATH`, the Node.js it bundles (the openai-bundled plugins
- * start their servers as `exec "$CODEX_MCP_NODE_PATH" ./server.mjs`). DSH
- * provides the Node.js running it instead. They reach a server only through
- * its configuration (`env_vars`, `env`, `${VAR}` in its command or arguments).
+ * A plugin server's variables: its plugin, its data directory, the project
+ * it works for (a project's assets: that project; otherwise the directory
+ * DSH runs in, as Claude Code's project is the one it started in), and its
+ * `userConfig` values (the declared defaults when none are given).
  */
-export function harnessVariables(plugin: Pick<ForeignPlugin, 'source'>): Readonly<Record<string, string>> {
-  return plugin.source === 'codex' ? { CODEX_HOME: codexHome(), CODEX_MCP_NODE_PATH: process.execPath } : {}
+export function mcpVariablesOf(plugin: Pick<ForeignPlugin, 'root' | 'source'> & { readonly manifest?: Readonly<Record<string, unknown>> }, dataDir: string, env?: Readonly<Record<string, string>>, options: Readonly<Record<string, string>> = effectiveValues(userConfigOptions(plugin.manifest), {})): McpVariables {
+  return { pluginRoot: plugin.root, dataDir, projectDir: projectRootOf(plugin) ?? process.cwd(), dialect: environmentDialect(plugin.source), ...(env !== undefined ? { env } : {}), options }
+}
+
+/** The places of a server's variables. */
+function placesOf(vars: McpVariables): PartPlaces {
+  return { pluginRoot: vars.pluginRoot, dataDir: vars.dataDir, ...(vars.projectDir !== undefined ? { projectDir: vars.projectDir } : {}), ...(vars.options !== undefined ? { options: vars.options } : {}) }
 }
 
 /**
@@ -115,69 +124,42 @@ export function projectRootOf(plugin: { readonly manifest?: Readonly<Record<stri
 }
 
 /**
- * Expand `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}`, `${PLUGIN_ROOT}`,
- * `${PLUGIN_DATA}`, `${VAR}` and `${VAR:-default}` the way Claude Code expands
- * `.mcp.json`; then what the harness provides ({@link McpVariables.provided}).
- * Unknown variables without a default expand to empty text; a stdio server
- * whose command or arguments need one does not start (`missingVariables`).
- * The value goes in as plain text, as in Claude Code: expanded into an
- * explicit `sh -c '… ${VAR} …'` argument it becomes part of that script. The
- * values are the plugin author's and the user's own environment, so this
- * keeps the original harness's meaning instead of quoting them.
+ * Expand one field of a server's configuration the way its harness does
+ * (`plugin-environment.ts`): Claude Code expands its path variables, `${VAR}`
+ * and `${VAR:-default}`; Agent Plugins only `${PLUGIN_ROOT}` and
+ * `${PLUGIN_DATA}`. A `${VAR}` nothing sets expands to empty text; a stdio
+ * server whose command or arguments need one does not start
+ * (`missingVariables`). The value goes in as plain text, as in Claude Code:
+ * expanded into an explicit `sh -c '… ${VAR} …'` argument it becomes part of
+ * that script. The values are the plugin author's and the user's own
+ * environment, so this keeps the original harness's meaning instead of
+ * quoting them.
  */
-export function expandVariables(value: string, vars: McpVariables, env: NodeJS.ProcessEnv = process.env): string {
-  const expand = (name: string, fallback: string | undefined): string => {
-    if (name === 'CLAUDE_PLUGIN_ROOT' || name === 'PLUGIN_ROOT') return vars.pluginRoot
-    if (name === 'CLAUDE_PLUGIN_DATA' || name === 'PLUGIN_DATA') return vars.dataDir
-    const resolved = [vars.env?.[name], env[name], vars.provided?.[name]].find(value => value !== undefined && value.length > 0)
-    return resolved ?? fallback ?? ''
-  }
-  // A scan: `/\$\{(NAME)(?::-([^}]*))?\}/g` reads to the end from every unclosed `${NAME:-`, quadratic.
-  let out = ''
-  let index = 0
-  let close = -1
-  for (;;) {
-    const start = value.indexOf('${', index)
-    if (close < start + 2) close = value.indexOf('}', start + 2)
-    if (start === -1 || close === -1) return out + value.slice(index)
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?$/su.exec(value.slice(start + 2, close))
-    if (match === null) {
-      out += value.slice(index, start + 2)
-      index = start + 2
-      continue
-    }
-    out += value.slice(index, start) + expand(match[1] ?? '', match[2])
-    index = close + 1
-  }
+export function expandVariables(value: string, vars: McpVariables, env: NodeJS.ProcessEnv = process.env, kind: 'mcp-stdio' | 'mcp-remote' = 'mcp-stdio'): string {
+  return expandField(value, partContract(vars.dialect ?? 'claude-code', kind), placesOf(vars), { ...(vars.env !== undefined ? { settings: vars.env } : {}), env })
 }
 
 /** Build the official mcp-client config for one component. */
 export function mcpClientConfig(component: McpComponent, serverName: string, vars: McpVariables): Record<string, unknown> {
-  const expand = (value: string): string => expandVariables(value, vars)
-  const expandRecord = (record: Readonly<Record<string, string>> | undefined): Record<string, string> =>
-    Object.fromEntries(Object.entries(record ?? {}).map(([key, value]) => [key, expand(value)]))
+  const dialect = vars.dialect ?? 'claude-code'
   if (component.transport === 'stdio') {
+    const contract = partContract(dialect, 'mcp-stdio')
+    const expand = (field: PartField, value: string): string => contract.fields.includes(field) ? expandVariables(value, vars) : value
     if (component.command === undefined) throw new Error(`MCP server "${component.name}" has no command`)
-    const env = expandRecord(component.env)
+    const env = Object.fromEntries(Object.entries(component.env ?? {}).map(([key, value]) => [key, expand('env', value)]))
     const missing = missingVariables(component, env, vars)
     if (missing.length > 0) {
       throw new Error(`MCP server "${component.name}" needs ${missing.join(', ')}, which DSH does not provide; set ${missing.length > 1 ? 'them' : 'it'} in the environment DSH starts in`)
     }
-    const command = resolveCommand(expand(component.command), vars.pluginRoot)
+    const command = resolveCommand(expand('command', component.command), vars.pluginRoot)
     return {
       serverName,
       transport: 'stdio',
       command,
-      args: (component.args ?? []).map(expand),
-      env: {
-        ...vars.env,
-        ...env,
-        CLAUDE_PLUGIN_ROOT: vars.pluginRoot,
-        CLAUDE_PLUGIN_DATA: vars.dataDir,
-        PLUGIN_ROOT: vars.pluginRoot,
-        PLUGIN_DATA: vars.dataDir,
-      },
-      cwd: component.cwd === undefined ? vars.pluginRoot : workingDirectory(component, expand(component.cwd), vars.pluginRoot),
+      args: (component.args ?? []).map(arg => expand('args', arg)),
+      // The harness's own variables are set last, over the configured `env` (Agent Plugins §9.1).
+      env: { ...vars.env, ...env, ...exportedEnvironment(contract, placesOf(vars)) },
+      cwd: component.cwd === undefined ? vars.pluginRoot : workingDirectory(component, expand('cwd', component.cwd), vars.pluginRoot),
       failOnStartupError: true,
       toolCallTimeoutMs: component.toolTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS,
       ...(component.startupTimeoutMs !== undefined ? { startupTimeoutMs: component.startupTimeoutMs } : {}),
@@ -185,17 +167,33 @@ export function mcpClientConfig(component: McpComponent, serverName: string, var
   }
   if (component.transport === 'streamable-http') {
     if (component.url === undefined) throw new Error(`MCP server "${component.name}" has no url`)
+    const remote = remoteFields(component, vars)
     return {
       serverName,
       transport: 'streamable-http',
-      url: expand(component.url),
-      headers: expandRecord(component.headers),
+      url: remote.url,
+      headers: remote.headers,
       failOnStartupError: true,
       toolCallTimeoutMs: component.toolTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS,
       ...(component.startupTimeoutMs !== undefined ? { startupTimeoutMs: component.startupTimeoutMs } : {}),
     }
   }
   throw new UnsupportedMcpTransportError(component.transport)
+}
+
+/** The URL a remote server connects to, expanded as at mount: what its sign-in is kept under. */
+export function remoteServerUrl(component: Pick<McpComponent, 'url' | 'headers'>, vars: McpVariables): string {
+  return remoteFields(component, vars).url
+}
+
+/** A remote server's `url` and `headers`, expanded where its harness expands them. */
+function remoteFields(component: Pick<McpComponent, 'url' | 'headers'>, vars: McpVariables): { url: string; headers: Record<string, string> } {
+  const contract = partContract(vars.dialect ?? 'claude-code', 'mcp-remote')
+  const expand = (field: PartField, value: string): string => contract.fields.includes(field) ? expandVariables(value, vars, process.env, 'mcp-remote') : value
+  return {
+    url: expand('url', component.url ?? ''),
+    headers: Object.fromEntries(Object.entries(component.headers ?? {}).map(([key, value]) => [key, expand('headers', value)])),
+  }
 }
 
 /**
@@ -248,25 +246,10 @@ export function servedByCatalog(ctx: object, component: McpComponent, options: {
  * with that reason. A remote server that requires sign-in stays mounted in
  * that state.
  */
-export async function mountMcp(ctx: Context, component: McpComponent, serverName: string, vars: McpVariables, remoteHost: RemoteMcpHost, options: { readonly catalog?: boolean } = {}): Promise<McpMount> {
-  const catalog = servedByCatalog(ctx, component, options) ? composedCatalog(ctx) : undefined
-  if (catalog !== undefined) {
-    const config = mcpClientConfig(component, serverName, vars)
-    const program = String(config['command'])
-    const resolved = findProgram(program, String(config['cwd']))
-    if (resolved === undefined) {
-      throw new Error(`MCP server "${component.name}" needs the program "${program}", which is not installed or not on PATH`)
-    }
-    return { serverName, catalog: true, dispose: await mountInCatalog(ctx, catalog, component, serverName, config, program, resolved, component.startupTimeoutMs ?? READY_TIMEOUT_MS) }
-  }
+export async function mountMcp(ctx: Context, component: McpComponent, serverName: string, vars: McpVariables, remoteHost: RemoteMcpHost, options: { readonly catalog?: boolean; readonly probes?: StartProbes } = {}): Promise<McpMount> {
   if (component.transport === 'streamable-http' || component.transport === 'sse') {
     if (component.url === undefined) throw new Error(`MCP server "${component.name}" has no url`)
-    const expand = (value: string): string => expandVariables(value, vars)
-    const server: RemoteMcp = new RemoteMcp(ctx, {
-      ...component,
-      url: expand(component.url),
-      headers: Object.fromEntries(Object.entries(component.headers ?? {}).map(([key, value]) => [key, expand(value)])),
-    }, serverName, remoteHost.auth, state => remoteHost.onState(server, state))
+    const server: RemoteMcp = new RemoteMcp(ctx, { ...component, ...remoteFields(component, vars) }, serverName, remoteHost.auth, state => remoteHost.onState(server, state))
     const state = await server.start()
     if (state.kind === 'failed') {
       await server.dispose()
@@ -274,11 +257,32 @@ export async function mountMcp(ctx: Context, component: McpComponent, serverName
     }
     return { serverName, remote: server, dispose: () => server.dispose() }
   }
+  // The data directory exists before a server that is given it starts (Claude Code: "created on first reference").
+  const contract = partContract(vars.dialect ?? 'claude-code', 'mcp-stdio')
+  const texts = [component.command ?? '', ...component.args ?? [], ...Object.values(component.env ?? {}), component.cwd ?? '']
+  if (component.transport === 'stdio') ensureDataFor(contract, placesOf(vars), texts)
   const config = mcpClientConfig(component, serverName, vars)
   const program = String(config['command'])
-  if (findProgram(program, String(config['cwd'])) === undefined) {
+  const resolved = findProgram(program, String(config['cwd']))
+  if (resolved === undefined) {
     throw new Error(`MCP server "${component.name}" needs the program "${program}", which is not installed or not on PATH`)
   }
+  const findings = preflight(config, texts, contract, placesOf(vars))
+  if (findings.length > 0) throw new Error(`MCP server "${component.name}" cannot start: ${findings.join('; ')}`)
+  // Neither path keeps what the server wrote: when the server ran and ended, it is started once more on its own to tell why.
+  const explained = async (error: unknown): Promise<Error> => {
+    const why = await (options.probes ?? startProbes).explain(component.id, config, resolved, error)
+    return new Error(why === undefined ? messageOf(error) : `${messageOf(error)}; ${why}`, { cause: error })
+  }
+  const catalog = servedByCatalog(ctx, component, options) ? composedCatalog(ctx) : undefined
+  if (catalog !== undefined) {
+    try {
+      return { serverName, catalog: true, dispose: await mountInCatalog(ctx, catalog, component, serverName, config, program, resolved, component.startupTimeoutMs ?? READY_TIMEOUT_MS) }
+    } catch (error: unknown) {
+      throw await explained(error)
+    }
+  }
+  // A host that cannot mount the client fails here, before any server process exists: there is nothing to start again.
   const module = await import('@deepseek-ai/dsh-mcp-client')
   const fiber = ctx.plugin(module as never, config as never)
   try {
@@ -286,7 +290,7 @@ export async function mountMcp(ctx: Context, component: McpComponent, serverName
     await withTimeout(fiber as unknown as Promise<unknown>, readyMs, `MCP server "${component.name}" did not become ready within ${readyMs / 1000}s`)
   } catch (error: unknown) {
     await fiber.dispose()
-    throw new Error(`MCP server "${component.name}" failed to start: ${rootCause(error)}`)
+    throw await explained(new Error(`MCP server "${component.name}" failed to start: ${rootCause(error)}`, { cause: error }))
   }
   return { serverName, dispose: async () => { await fiber.dispose() } }
 }
@@ -312,11 +316,6 @@ export function mcpServerName(name: string): string {
   if (collapsed === base && base.length > 0 && base.length <= MAX_SERVER_NAME_LENGTH) return base
   const kept = collapsed.slice(0, SERVER_NAME_KEPT_LENGTH).replace(/[_-]+$/u, '')
   return `${kept.length > 0 ? kept : 'mcp'}_${shortHash(base.length > 0 ? base : name, SERVER_NAME_HASH_LENGTH)}`
-}
-
-/** The per-plugin data directory under a profile-local root. */
-export function pluginDataDir(dataRoot: string, pluginId: string): string {
-  return join(dataRoot, pluginId.replace(/[^A-Za-z0-9._-]+/gu, '-'))
 }
 
 function resolveCommand(command: string, root: string): string {

@@ -72,6 +72,8 @@ export interface HarnessMarketplace {
 export interface DialectScanOptions {
   /** Plugin name to use instead of the manifest's (a second plugin of the same name). */
   readonly name?: string
+  /** The root is a copy in Harness Forge's own store of remote plugins (see `ScanOptions.forgeCopy`). */
+  readonly forgeCopy?: boolean
 }
 
 /** One harness's formats. */

@@ -18,7 +18,9 @@ import { messageOf } from '../shared/util.js'
 import { dshService, type DshService } from '../dsh/host.js'
 import type { HarnessForge } from '../forge/service.js'
 import type { InstalledPluginRecord } from '../forge/state.js'
+import { ownSettingsOf, type OwnSettings } from '../forge/hook-dependency.js'
 import { findBun } from '../opencode/bun.js'
+import { redactDeep } from '../shared/secret-values.js'
 
 /**
  * Harness Forge's own version, from its package.json: the nearest one up
@@ -342,8 +344,20 @@ export class Workbench {
   async overview(): Promise<Overview> {
     const adapters = await this.enabledAdapters()
     const { scanned, unreadable, link } = this.overviewSources()
+    // The person's own settings of each harness, read where that harness keeps them whether or not discovery lists
+    // that folder (the same reading the Get plugins confirmation and the hooks row use): what its plugins' hooks may
+    // call MCP servers from.
+    const settingsBySource = new Map<string, OwnSettings>()
+    const ownSettings = (source: string): OwnSettings => {
+      if (!settingsBySource.has(source)) settingsBySource.set(source, ownSettingsOf(source, id => this.installs.live.get(id)?.record))
+      return settingsBySource.get(source)!
+    }
+    const mcp = typeof this.forge.lookup === 'function' ? this.forge.lookup('mcp') : undefined
+    const serverTools = (componentId: string): readonly string[] | undefined => mcp?.serverTools?.(componentId)
     const items = scanned.map(({ plugin, record, enabled, enabledUnknown }) => {
-      const item = itemOf(plugin, record, adapters)
+      // Its saved options, sensitive ones included: the ledger read them when it applied the plugin.
+      // Its mounted MCP servers' tools, which its skills may name: the MCP row knows those it can read.
+      const item = itemOf(plugin, record, adapters, ownSettings(plugin.source), record !== undefined ? this.forge.userConfig?.saved(plugin.id) ?? {} : {}, serverTools)
       if (item.installed) return item
       return enabled === false ? { ...item, enabled: false as const } : enabledUnknown !== undefined ? { ...item, enabledUnknown } : item
     })
@@ -352,7 +366,7 @@ export class Workbench {
       const followed = followedItemOf(item, this.installs.live.get(item.id)?.record, !existsSync(item.root))
       return this.fetched(item.root) ? { ...followed, fetched: true as const } : followed
     })
-    return overviewOf(qualifyDuplicateNames(marked), link)
+    return redactDeep(overviewOf(qualifyDuplicateNames(marked), link))
   }
 
   /** Read-only workbench diagnostics: host services, mounts, tool budget and row failures. */
@@ -361,8 +375,17 @@ export class Workbench {
     const faults = this.forge.faults()
     const failedMounts = this.installs.list().flatMap(plugin => (plugin.mounts ?? [])
       .filter(mount => mount.status === 'failed')
-      .map(mount => ({ pluginId: plugin.id, plugin: plugin.displayName ?? plugin.name, kind: mount.kind, name: mount.name, ...(mount.events !== undefined ? { events: mount.events } : {}), error: mount.error ?? '' })))
-    return {
+      .map(mount => ({
+        pluginId: plugin.id,
+        plugin: plugin.displayName ?? plugin.name,
+        kind: mount.kind,
+        name: mount.name,
+        ...(mount.events !== undefined ? { events: mount.events } : {}),
+        error: mount.error ?? '',
+        // A part that failed to mount can be mounted again without restarting DSH (`retryPart`).
+        ...(mount.componentId !== undefined ? { componentId: mount.componentId, ...(this.forge.ledger.retryable(plugin.id, mount.componentId) ? { retryable: true } : {}) } : {}),
+      })))
+    return redactDeep({
       // What the page says first: Harness Forge's own parts (rows) and the migrated parts are counted apart.
       summary: { ok: faults.length === 0 && failedMounts.length === 0, faults: faults.length, failedMounts: failedMounts.length },
       host: this.hostCapabilities(),
@@ -381,7 +404,7 @@ export class Workbench {
       plugins: this.installs.list().map(plugin => ({ id: plugin.id, source: plugin.source, root: plugin.root, installedAt: plugin.installedAt })),
       statePath: this.installs.statePath,
       dataRoot: this.installs.dataRoot,
-    }
+    })
   }
 
   /** List all skill roots the skills row serves (none while it is off). */

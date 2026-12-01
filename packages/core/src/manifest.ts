@@ -1,6 +1,7 @@
 /**
  * Read-only plugin scanner for the portable Agent Plugins format and the
- * Claude Code / Codex dialects. It never executes a foreign file and never
+ * Claude Code / Codex dialects, driven by each dialect's layout contract
+ * (`dialects/layout-contract.ts`). It never executes a foreign file and never
  * writes to the plugin root.
  * @module @kirkchinese/harness-forge-core
  */
@@ -15,10 +16,13 @@ import {
 } from './frontmatter.js'
 import { childId, kebabCase, pluginId, uniqueName } from './naming.js'
 import { fingerprintPlugin } from './fingerprint.js'
+import { hookTableSummary, readHookEventTable } from './hook-table.js'
 import { detectLicense } from './license.js'
 import { codexSkillPolicy } from './dialects/codex/skill-policy.js'
 import { codexMcpServer, notStartedBy } from './dialects/codex/mcp-server.js'
+import { ENTRY_RECORD_FILE, combineEntry, entryOfPluginRoot, type EntryManifest } from './marketplace.js'
 import { usesAgentMcpSchema, usesAgentPluginSchema, validateAgentMcp, validateAgentPlugin } from './schema.js'
+import { HARNESS_MANIFESTS, SKILL_FILE, SKILL_PATH_IS_FILE, layoutFor, type LayoutContract, type LayoutPart, type LayoutRule } from './dialects/layout-contract.js'
 import {
   childDirectories,
   isDirectory,
@@ -75,6 +79,16 @@ export interface ScanOptions {
   readonly name?: string
   /** A manifest a dialect builds for a folder that has none on disk, used instead of detection. */
   readonly manifest?: { readonly kind: ManifestKind; readonly data: Record<string, unknown> }
+  /**
+   * The Claude Code marketplace entry the plugin was installed from, combined with its `plugin.json`
+   * ({@link combineEntry}); `null` for none. Unset: the entry the folder itself records ({@link entryOfPluginRoot}).
+   */
+  readonly entry?: EntryManifest | null
+  /**
+   * The root is a copy in Harness Forge's own store of remote plugins, where an earlier Forge may have written the
+   * entry into `plugin.json`. Only there is a `plugin.json` equal to the entry read as no `plugin.json`.
+   */
+  readonly forgeCopy?: boolean
 }
 
 /** The result of a scan, including non-fatal warnings. */
@@ -170,7 +184,9 @@ export function hasLayoutDirectory(root: string, names: readonly string[]): bool
 
 /**
  * Scan one plugin directory. The scan is read-only and tolerant: a malformed
- * component produces a warning, not a thrown error.
+ * component produces a warning, not a thrown error. Every part is read through
+ * the dialect's layout contract (`dialects/layout-contract.ts`): only the files
+ * and manifest keys that dialect's harness reads, combined as it combines them.
  * @param root - absolute plugin root.
  * @param options - connector identity and optional marketplace facts.
  * @returns a fully populated {@link ForeignPlugin}.
@@ -188,23 +204,38 @@ export function scanPlugin(root: string, options: ScanOptions): ScanResult {
   const overlay = options.source === 'codex' || manifestKind === 'codex'
     ? readJsonObject(join(root, '.codex-plugin', 'plugin.json'))
     : undefined
+  const portableRoot = detected?.kind === 'agent-plugins'
   if (overlay !== undefined) {
-    manifest = {
-      ...manifest,
-      ...overlay,
-      skills: overlay['skills'] ?? manifest['skills'],
-      mcpServers: overlay['mcpServers'] ?? manifest['mcpServers'],
-      hooks: overlay['hooks'] ?? manifest['hooks'],
+    // A key neither declares stays absent: the manifest a scan returns holds no undefined fields.
+    const merged: Record<string, unknown> = { ...manifest, ...overlay }
+    for (const key of ['skills', 'mcpServers', 'hooks']) {
+      const value = overlay[key] ?? manifest[key]
+      if (value === undefined) delete merged[key]
+      else merged[key] = value
     }
+    manifest = merged
     manifestKind = 'codex'
   }
+  const contract = layoutFor(manifestKind, options.source, portableRoot && options.source === 'codex')
+  // A Claude Code plugin installed from a marketplace is read with its entry, which is also manifest.
+  const entry = contract.id === 'claude-code' && options.manifest === undefined
+    ? options.entry === undefined ? entryOfPluginRoot(root, options.name, { forgeCopy: options.forgeCopy === true }) : options.entry ?? undefined
+    : undefined
+  const combined = entry !== undefined
+    ? combineEntry(detected !== undefined && detected.kind === 'claude-code' && isFile(detected.path) ? manifest : undefined, entry, { forgeCopy: options.forgeCopy === true })
+    : undefined
+  if (combined !== undefined && combined.conflict === undefined) manifest = combined.manifest
+  // Codex reading a portable package takes its OpenAI settings (hooks, apps) from `extensions.com.openai`, or from
+  // the overlay when that object is absent; skills and MCP servers stay in their fixed places.
+  const openAi = isPlainObject(detected?.data['extensions']) ? (detected.data['extensions'] as Record<string, unknown>)['com.openai'] : undefined
+  const layoutManifest = contract.id === 'codex-portable' ? (isPlainObject(openAi) ? openAi : overlay ?? {}) : manifest
+  const manifestFile = contract.id === 'codex-portable'
+    ? (isPlainObject(openAi) ? 'plugin.json#extensions.com.openai' : '.codex-plugin/plugin.json')
+    : detected === undefined || options.manifest !== undefined ? '' : toPosix(relative(root, detected.path))
   const rawName = options.name ?? stringField(manifest, 'name') ?? basename(root)
   const name = kebabCase(rawName)
   const id = pluginId(options.source, name)
   const components: ForeignComponent[] = []
-  const usedSkillNames = new Set<string>()
-  const usedCommandNames = new Set<string>()
-  const usedAgentNames = new Set<string>()
 
   const push = (component: ForeignComponent): void => {
     components.push(component)
@@ -212,6 +243,7 @@ export function scanPlugin(root: string, options: ScanOptions): ScanResult {
   const warn = (code: string, message: string, extra: Partial<PluginWarning> = {}): void => {
     warnings.push({ code, message, ...extra })
   }
+  for (const problem of combined?.problems ?? []) warn(problem.code, problem.message)
   if (detected?.invalid !== undefined) warn('manifest-invalid', `${toPosix(relative(root, detected.invalid))} is not valid JSON`, { path: toPosix(relative(root, detected.invalid)) })
   // A manifest that names a schema nobody here knows is not a plugin this scanner can read as meant; judged as found,
   // before a Codex overlay is merged over it (which would make the result look like a Codex manifest).
@@ -221,24 +253,34 @@ export function scanPlugin(root: string, options: ScanOptions): ScanResult {
   if (usesAgentPluginSchema(manifest)) {
     for (const error of validateAgentPlugin(manifest)) warn('schema-invalid', `plugin.json: ${error}`, { path: 'plugin.json' })
   }
+  noteOtherHarnesses(root, contract, detected !== undefined && options.manifest === undefined && isFile(detected.path), warn)
 
-  addSkills(root, id, manifest, manifestKind, push, warn, usedSkillNames)
-  // A folder of Agent Skills holds skills and MCP servers only: its `commands/` or `agents/` is a skill, not a plugin directory.
-  const skillsOnly = manifestKind === 'agent-skills'
-  if (!skillsOnly) {
-    addCommands(root, id, manifest, manifestKind, push, warn, usedCommandNames)
-    addAgents(root, id, manifest, manifestKind, push, warn, usedAgentNames)
-    addHooks(root, id, manifest, manifestKind, push, warn)
+  const reader: LayoutReader = {
+    root,
+    plugin: id,
+    contract,
+    manifest: layoutManifest,
+    manifestFile: combined !== undefined && manifestFile.length === 0 ? ENTRY_RECORD_FILE.replace(/\\/gu, '/') : manifestFile,
+    warn,
+    skillsReplaceDefault: combined?.skillsReplaceDefault === true,
+    replacedHookEvents: combined?.replacedHookEvents ?? [],
   }
-  addMcp(root, id, manifest, options.source === 'codex' || manifestKind === 'codex', push, warn)
-  if (!skillsOnly) addUi(root, id, manifest, manifestKind, push, warn)
-  addCode(root, id, manifest, manifestKind, components, push, warn)
+  // A strict: false entry that also declares components: Claude Code does not load the plugin, so nothing is read.
+  if (combined?.conflict === undefined) {
+    addSkills(reader, push, new Set<string>())
+    addCommands(reader, push, new Set<string>())
+    addAgents(reader, push, new Set<string>())
+    addHooks(reader, push)
+    addMcp(reader, contract.id === 'codex' || contract.id === 'codex-portable', push)
+    addUi(reader, manifest, manifestKind, push)
+    addCode(root, id, manifest, components, push, warn)
+  }
   // A hooks file that only lists a mod's modules has no hooks of its own: the modules are the code components.
   for (let index = components.length - 1; index >= 0; index--) {
     const component = components[index]
     if (component?.kind === 'hooks' && component.events.length === 0 && component.modules.length > 0) components.splice(index, 1)
   }
-  addUnmapped(root, id, manifest, push)
+  addUnmapped(reader, manifest, push)
 
   const ref: SourceRef = {
     kind: options.source,
@@ -271,53 +313,146 @@ export function scanPlugin(root: string, options: ScanOptions): ScanResult {
 }
 
 // ---------------------------------------------------------------------------
+// Reading through the layout contract
+// ---------------------------------------------------------------------------
+
+type Warn = (code: string, message: string, extra?: Partial<PluginWarning>) => void
+
+/** What every part reader needs: the plugin, its contract, and the manifest object its keys are read from. */
+interface LayoutReader {
+  readonly root: string
+  readonly plugin: string
+  readonly contract: LayoutContract
+  readonly manifest: Record<string, unknown>
+  /** The manifest file the keys are in, relative to the root (for provenance); empty when built, not read. */
+  readonly manifestFile: string
+  readonly warn: Warn
+  /** A marketplace entry at the marketplace root lists the skills: the default `skills/` is not scanned. */
+  readonly skillsReplaceDefault?: boolean
+  /** Hook events a marketplace entry's matchers replace in what the manifest declares. */
+  readonly replacedHookEvents?: readonly string[]
+}
+
+/** The manifest value that declares a part: the first of its keys present, or none for a fixed location. */
+function declaredPart(reader: LayoutReader, rule: LayoutRule): { readonly key: string; readonly value: unknown } | undefined {
+  if (rule.combine === 'fixed') return undefined
+  for (const key of rule.keys) {
+    let value: unknown = reader.manifest
+    for (const segment of key.split('.')) value = isPlainObject(value) ? value[segment] : undefined
+    if (value !== undefined) return { key, value }
+  }
+  return undefined
+}
+
+/** The paths a declared value names (one string, or the strings of an array), resolved inside the root. */
+function declaredPaths(reader: LayoutReader, key: string, value: unknown): string[] {
+  const entries = typeof value === 'string' ? [value] : Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
+  // "agents, skills, outputStyles, workflows, and experimental.themes take one path or an array of paths": anything else
+  // is a type mismatch, which Claude Code does not load.
+  if (Array.isArray(value) && entries.length < value.length) reader.warn('path-not-string', `"${key}" holds ${value.length - entries.length} entr${value.length - entries.length === 1 ? 'y' : 'ies'} that ${value.length - entries.length === 1 ? 'is' : 'are'} not a path; they are not read`)
+  const out: string[] = []
+  for (const entry of entries) {
+    const resolved = resolveInside(reader.root, entry)
+    if (resolved === undefined) reader.warn('path-escape', `${key} path escapes the plugin root: ${entry}`)
+    else out.push(resolved)
+  }
+  return out
+}
+
+/** Where to read a replace/add/fixed part from: its defaults, the declared paths, or both, as the rule combines them. */
+function partLocations(reader: LayoutReader, rule: LayoutRule): { readonly locations: string[]; readonly declared?: { readonly key: string; readonly value: unknown } } {
+  const declared = declaredPart(reader, rule)
+  const defaults = rule.defaults.map(location => join(reader.root, location))
+  if (declared === undefined) return { locations: defaults }
+  const paths = declaredPaths(reader, declared.key, declared.value)
+  if (rule.combine === 'replace') noteIgnoredDefault(reader, rule, declared.key, paths)
+  return { locations: rule.combine === 'replace' ? paths : [...defaults, ...paths], declared }
+}
+
+/**
+ * A default location a manifest key replaces, while it is there, is not read. Claude Code says so in the same words
+ * ("Default <folder>/ folder is ignored because the manifest sets "<key>""), unless a declared path is inside it.
+ */
+function noteIgnoredDefault(reader: LayoutReader, rule: LayoutRule, key: string, paths: readonly string[]): void {
+  for (const location of rule.defaults) {
+    const absolute = join(reader.root, location)
+    const folder = isDirectory(absolute)
+    if (!folder && !isFile(absolute)) continue
+    if (paths.some(path => isInside(absolute, path))) continue
+    reader.warn('default-ignored', `Default ${location}${folder ? '/ folder' : ''} is ignored because the manifest sets "${key}"`, { path: location })
+  }
+}
+
+/** An info note naming the other harnesses' manifests a plugin ships, which this read leaves alone. */
+function noteOtherHarnesses(root: string, contract: LayoutContract, ownManifest: boolean, warn: Warn): void {
+  const others = HARNESS_MANIFESTS.filter(({ path }) => {
+    if (contract.manifests.includes(path)) return false
+    const file = join(root, path)
+    if (!isFile(file)) return false
+    // A root plugin.json is an Agent Plugins manifest only with that schema; package metadata of other tools often uses the name.
+    return path !== 'plugin.json' || usesAgentPluginSchema(readJsonObject(file) ?? {})
+  }).map(({ label }) => label)
+  if (others.length === 0) return
+  const unique = [...new Set(others)]
+  const using = ownManifest ? `using the ${contract.label} one` : `reading it as a ${contract.label} plugin`
+  warn('other-harness-manifests', `also has manifests for ${unique.join(', ')}; ${using}`, { severity: 'info' })
+}
+
+// ---------------------------------------------------------------------------
 // Skills
 // ---------------------------------------------------------------------------
 
-function addSkills(
-  root: string,
-  plugin: string,
-  manifest: Record<string, unknown>,
-  kind: ManifestKind,
-  push: (component: SkillComponent) => void,
-  warn: (code: string, message: string, extra?: Partial<PluginWarning>) => void,
-  used: Set<string>,
-): void {
-  const roots = new Set<string>([join(root, 'skills')])
-  for (const extra of stringArrayField(manifest, 'skills')) {
-    const resolved = resolveInside(root, extra)
-    if (resolved === undefined) {
-      warn('path-escape', `skills path escapes the plugin root: ${extra}`)
+function addSkills(reader: LayoutReader, push: (component: SkillComponent) => void, used: Set<string>): void {
+  const rule = reader.contract.parts.skills
+  if (rule === undefined) return
+  const { root, plugin, warn } = reader
+  const { locations: read, declared } = partLocations(reader, rule)
+  const defaults = new Set(rule.defaults.map(location => join(root, location)))
+  // An entry at the marketplace root that lists skills: "only those subdirectories load, and the plugin's default
+  // skills/ directory isn't scanned".
+  const locations = reader.skillsReplaceDefault === true && declared !== undefined ? read.filter(location => !defaults.has(location)) : read
+  const claude = reader.contract.id === 'claude-code'
+  // Each skill is one SKILL.md, read once however many locations reach it.
+  const bodies: Array<{ readonly body: string; readonly fallback: string }> = []
+  for (const location of locations) {
+    const listed = declared !== undefined && !defaults.has(location)
+    if (isFile(location) && /SKILL\.md$/iu.test(location)) {
+      // Claude Code: "A `skills` entry in the manifest that points at a `SKILL.md` file rather than its directory".
+      if (claude) warn('skill-path-file', `${SKILL_PATH_IS_FILE}: ${toPosix(relative(root, location))}`, { path: toPosix(relative(root, location)) })
+      else bodies.push({ body: location, fallback: stem(dirname(location)) })
       continue
     }
-    if (isFile(resolved) && /SKILL\.md$/iu.test(resolved)) {
-      addSkillFile(root, plugin, resolved, stem(dirname(resolved)), push, warn, used)
+    if (isDirectory(location)) {
+      // A listed directory may be one skill itself ("skills": ["."]), else a folder of skill directories.
+      if (listed && isFile(join(location, SKILL_FILE))) bodies.push({ body: join(location, SKILL_FILE), fallback: basename(location) })
+      else for (const child of childDirectories(location)) if (isFile(join(location, child, SKILL_FILE))) bodies.push({ body: join(location, child, SKILL_FILE), fallback: child })
       continue
     }
-    if (isDirectory(resolved)) {
-      roots.add(resolved)
-      continue
-    }
-    warn('skill-missing', `skills path is neither a directory nor SKILL.md: ${extra}`)
+    if (listed) warn('skill-missing', `skills path is neither a directory nor SKILL.md: ${toPosix(relative(root, location))}`)
   }
-  // Claude: a root SKILL.md is a single skill when there is no skills/ or
-  // manifest skills key.
-  if (kind === 'claude-code' && !isDirectory(join(root, 'skills')) && !Array.isArray(manifest['skills']) && isFile(join(root, 'SKILL.md'))) {
-    addSkillFile(root, plugin, join(root, 'SKILL.md'), kebabCase(basename(root)), push, warn, used)
+  const rootSkill = reader.contract.rootSkill
+  const rootFile = join(root, SKILL_FILE)
+  // A root SKILL.md the skills folder wins over (Claude Code) is a single skill only when there is no skills/ and no
+  // manifest skills key. With or without plugin.json: "The manifest is optional", and a package.json beside it is no
+  // manifest of Claude Code's.
+  if (rootSkill?.wins === 'skills-folder' && !isDirectory(join(root, 'skills')) && declared === undefined && isFile(rootFile)) {
+    bodies.push({ body: rootFile, fallback: kebabCase(basename(root)) })
   }
-  for (const skillsRoot of roots) {
-    if (!isDirectory(skillsRoot)) continue
-    for (const child of childDirectories(skillsRoot)) {
-      const body = join(skillsRoot, child, 'SKILL.md')
-      if (isFile(body)) addSkillFile(root, plugin, body, child, push, warn, used)
-    }
-    // Flat `<name>.md` skills are accepted by DSH but not Agent Plugins; they
-    // are useful for DSH's own provider and harmless to report.
-    for (const entry of safeEntries(skillsRoot)) {
-      if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
-        addSkillFile(root, plugin, join(skillsRoot, entry.name), stem(entry.name), push, warn, used)
-      }
-    }
+  // A root skill that wins: skill folders inside it are its own files, which the person is told were not read as skills.
+  if (rootSkill?.wins === 'root' && locations.includes(rootFile)) {
+    const nested = [root, join(root, 'skills')].flatMap(folder => childDirectories(folder)
+      .filter(child => isFile(join(folder, child, SKILL_FILE)))
+      .map(child => toPosix(relative(root, join(folder, child)))))
+    if (nested.length > 0) warn('nested-skills-ignored', `SKILL.md at the root makes the folder one skill; ${nested.join(', ')} are read as its files, not as skills of their own`, { severity: 'info' })
+  }
+  // No harness reads a loose Markdown file in a skills folder as a skill: "Each skill is a directory containing
+  // SKILL.md" (Claude Code), "immediate child directories containing a regular SKILL.md" (Agent Plugins).
+  const seen = new Set<string>()
+  for (const { body, fallback } of bodies) {
+    const real = realOrLexical(body)
+    if (seen.has(real)) continue
+    seen.add(real)
+    addSkillFile(root, plugin, body, fallback, push, warn, used, claude)
   }
 }
 
@@ -329,6 +464,7 @@ function addSkillFile(
   push: (component: SkillComponent) => void,
   warn: (code: string, message: string, extra?: Partial<PluginWarning>) => void,
   used: Set<string>,
+  firstWins = false,
 ): void {
   const relativePath = toPosix(relative(root, bodyPath))
   if (!isInsideRoot(root, bodyPath)) {
@@ -341,6 +477,12 @@ function addSkillFile(
     return
   }
   const parsed = parseSkillFrontmatter(asset.data, fallbackName)
+  // Two skills of one name in one plugin: Claude Code documents no way to tell them apart, so the first one read is
+  // the skill, never a name it would not have.
+  if (firstWins && used.has(kebabCase(parsed.frontmatter.name))) {
+    warn('skill-name-taken', `${relativePath} is a second skill named "${parsed.frontmatter.name}"; the first one read is used`, { path: relativePath })
+    return
+  }
   for (const warning of parsed.warnings) warn(warning.code, warning.message, { path: relativePath })
   // Codex's `agents/openai.yaml`: a skill Codex may not choose on its own, and its short description.
   const policy = codexSkillPolicy(dirname(bodyPath))
@@ -368,18 +510,14 @@ function addSkillFile(
 // Commands
 // ---------------------------------------------------------------------------
 
-function addCommands(
-  root: string,
-  plugin: string,
-  manifest: Record<string, unknown>,
-  kind: ManifestKind,
-  push: (component: CommandComponent) => void,
-  warn: (code: string, message: string, extra?: Partial<PluginWarning>) => void,
-  used: Set<string>,
-): void {
-  const commandsKey = manifest['commands']
-  if (isPlainObject(commandsKey)) {
-    for (const [name, entry] of Object.entries(commandsKey)) {
+function addCommands(reader: LayoutReader, push: (component: CommandComponent) => void, used: Set<string>): void {
+  const rule = reader.contract.parts.commands
+  if (rule === undefined) return
+  const { root, plugin, warn } = reader
+  const declared = declaredPart(reader, rule)
+  if (declared !== undefined && isPlainObject(declared.value) && rule.shapes.includes('map')) {
+    const sources: string[] = []
+    for (const [name, entry] of Object.entries(declared.value)) {
       if (!isPlainObject(entry)) {
         warn('command-invalid', `command "${name}" is not an object`)
         continue
@@ -396,6 +534,7 @@ function addCommands(
           warn('command-missing', `command "${name}" source is missing or escapes the plugin root: ${source}`)
           continue
         }
+        sources.push(path)
         addCommandFile(root, plugin, path, name, push, warn, used)
       } else if (content !== undefined) {
         const target = uniqueName(name, used, `${plugin}:inline:${name}`)
@@ -408,30 +547,18 @@ function addCommands(
           body: content,
           bodyPath: '',
           frontmatter: entry,
+          ...(reader.manifestFile.length > 0 ? { path: reader.manifestFile, declaredIn: `${reader.manifestFile}#${declared.key}` } : {}),
         })
       } else {
         warn('command-invalid', `command "${name}" has neither source nor content`)
       }
     }
-    // An explicit command map replaces the default directory scan for every
-    // dialect; otherwise the same manifest would produce different components.
+    // The object map replaces the default commands/ scan as a path list does.
+    noteIgnoredDefault(reader, rule, declared.key, sources)
     return
   }
-  const replaced = Array.isArray(manifest['commands']) || typeof manifest['commands'] === 'string'
-  const paths = new Set<string>()
-  if (replaced) {
-    for (const entry of stringArrayField(manifest, 'commands')) {
-      const resolved = resolveInside(root, entry)
-      if (resolved === undefined) {
-        warn('path-escape', `commands path escapes the plugin root: ${entry}`)
-        continue
-      }
-      paths.add(resolved)
-    }
-  } else {
-    paths.add(join(root, 'commands'))
-  }
-  for (const commandsPath of paths) {
+  const { locations } = partLocations(reader, rule)
+  for (const commandsPath of locations) {
     if (isFile(commandsPath)) {
       addCommandFile(root, plugin, commandsPath, stem(commandsPath), push, warn, used, dirname(commandsPath))
     } else if (isDirectory(commandsPath)) {
@@ -487,30 +614,12 @@ function addCommandFile(
 // Agents
 // ---------------------------------------------------------------------------
 
-function addAgents(
-  root: string,
-  plugin: string,
-  manifest: Record<string, unknown>,
-  kind: ManifestKind,
-  push: (component: AgentComponent) => void,
-  warn: (code: string, message: string, extra?: Partial<PluginWarning>) => void,
-  used: Set<string>,
-): void {
-  const paths = new Set<string>()
-  const declared = stringArrayField(manifest, 'agents')
-  if (declared.length > 0) {
-    for (const entry of declared) {
-      const resolved = resolveInside(root, entry)
-      if (resolved === undefined) {
-        warn('path-escape', `agents path escapes the plugin root: ${entry}`)
-        continue
-      }
-      paths.add(resolved)
-    }
-  } else {
-    paths.add(join(root, 'agents'))
-  }
-  for (const agentPath of paths) {
+function addAgents(reader: LayoutReader, push: (component: AgentComponent) => void, used: Set<string>): void {
+  const rule = reader.contract.parts.agents
+  if (rule === undefined) return
+  const { root, plugin, warn } = reader
+  const { locations } = partLocations(reader, rule)
+  for (const agentPath of locations) {
     const files = isDirectory(agentPath) ? walkMarkdown(agentPath) : isFile(agentPath) ? [agentPath] : []
     for (const file of files) {
       const asset = readMarkdownAsset(file)
@@ -533,119 +642,101 @@ function addAgents(
       })
     }
   }
-  void kind
 }
 
 // ---------------------------------------------------------------------------
 // Hooks
 // ---------------------------------------------------------------------------
 
-function addHooks(
-  root: string,
-  plugin: string,
-  manifest: Record<string, unknown>,
-  kind: ManifestKind,
-  push: (component: HookComponent) => void,
-  warn: (code: string, message: string, extra?: Partial<PluginWarning>) => void,
-): void {
+function addHooks(reader: LayoutReader, push: (component: HookComponent) => void): void {
+  const rule = reader.contract.parts.hooks
+  if (rule === undefined) return
+  const { root, plugin, warn } = reader
   const configs = new Set<string>()
-  const addConfig = (entry: unknown): void => {
+  const inline: Array<Record<string, unknown>> = []
+  const addConfig = (entry: unknown, key: string): void => {
     if (typeof entry === 'string') {
       const resolved = resolveInside(root, entry)
-      if (resolved === undefined) warn('path-escape', `hooks path escapes the plugin root: ${entry}`)
+      if (resolved === undefined) warn('path-escape', `${key} path escapes the plugin root: ${entry}`)
       else if (isFile(resolved)) configs.add(resolved)
       else warn('hooks-missing', `hooks file is missing: ${entry}`)
     } else if (isPlainObject(entry)) {
-      // Inline hooks are retained as a synthetic component below.
-      addInlineHooks(root, plugin, entry, push, warn)
+      inline.push(entry)
     } else if (Array.isArray(entry)) {
-      for (const item of entry) addConfig(item)
+      for (const item of entry) addConfig(item, key)
     }
   }
-  const declared = manifest['hooks']
-  if (declared !== undefined) addConfig(declared)
-  const defaultHooks = join(root, 'hooks', 'hooks.json')
-  if (isFile(defaultHooks)) configs.add(defaultHooks)
+  const declared = declaredPart(reader, rule)
+  // Merge: the default file first, then what the manifest declares; replace: the manifest's instead of the default.
+  if (declared === undefined || rule.combine === 'merge') {
+    for (const location of rule.defaults) if (isFile(join(root, location))) configs.add(join(root, location))
+  }
+  const defaultConfigs = new Set(configs)
+  if (declared !== undefined) {
+    addConfig(declared.value, declared.key)
+    if (rule.combine === 'replace') noteIgnoredDefault(reader, rule, declared.key, [...configs])
+  }
+  // A marketplace entry's hooks replace the manifest's matchers for the events they name: a file the manifest declares
+  // is read without those events, as part of the inline configuration (Claude Code's strict mode).
+  const replaced = reader.replacedHookEvents ?? []
+  if (replaced.length > 0) {
+    for (const path of [...configs]) {
+      if (defaultConfigs.has(path)) continue
+      const events = readJsonObject(path)?.['hooks']
+      if (!isPlainObject(events)) continue
+      configs.delete(path)
+      inline.unshift(Object.fromEntries(Object.entries(events).filter(([event]) => !replaced.includes(event))))
+    }
+  }
   for (const path of configs) {
     const data = readJsonObject(path)
     if (data === undefined) {
       warn('hooks-unreadable', `cannot parse hooks file: ${toPosix(relative(root, path))}`)
       continue
     }
-    const hooks = isPlainObject(data['hooks']) ? data['hooks'] : data
-    const events: string[] = []
-    const handlerTypes = new Set<string>()
-    for (const [event, groups] of Object.entries(hooks)) {
-      if (event === 'modules') continue
-      if (!Array.isArray(groups)) continue
-      events.push(event)
-      for (const group of groups) {
-        if (!isPlainObject(group)) continue
-        const handlers = group['hooks']
-        if (!Array.isArray(handlers)) continue
-        for (const handler of handlers) {
-          if (isPlainObject(handler) && typeof handler['type'] === 'string') handlerTypes.add(handler['type'])
-        }
-      }
-    }
+    const table = readHookEventTable(data)
     const modules: string[] = []
-    if (Array.isArray(data['modules'])) {
-      for (const modulePath of data['modules']) {
-        if (typeof modulePath !== 'string') continue
-        const resolved = resolve(dirname(path), modulePath)
-        if (!isInside(root, resolved)) warn('path-escape', `hook module escapes the plugin root: ${modulePath}`)
-        else modules.push(resolved)
-      }
+    for (const modulePath of table.modules) {
+      const resolved = resolve(dirname(path), modulePath)
+      if (!isInside(root, resolved)) warn('path-escape', `hook module escapes the plugin root: ${modulePath}`)
+      else modules.push(resolved)
     }
+    const summary = hookTableSummary(table)
     push({
       id: childId(plugin, 'hooks', stem(path)),
       kind: 'hooks',
       name: stem(path),
       path: toPosix(relative(root, path)),
       configPath: path,
-      events: [...new Set(events)].sort(),
-      handlerTypes: [...handlerTypes].sort(),
+      ...summary,
       modules,
-      description: `${events.length} event(s)`,
+      description: `${summary.events.length} event(s)`,
     })
   }
-  void kind
+  // Inline configurations are one component, their event groups merged in declaration order.
+  if (inline.length > 0 && declared !== undefined) addInlineHooks(reader, declared.key, inline, push)
 }
 
-function addInlineHooks(
-  root: string,
-  plugin: string,
-  data: Record<string, unknown>,
-  push: (component: HookComponent) => void,
-  warn: (code: string, message: string, extra?: Partial<PluginWarning>) => void,
-): void {
-  const events: string[] = []
-  const handlerTypes = new Set<string>()
-  for (const [event, groups] of Object.entries(data)) {
-    if (!Array.isArray(groups)) continue
-    events.push(event)
-    for (const group of groups) {
-      if (!isPlainObject(group)) continue
-      const handlers = group['hooks']
-      if (!Array.isArray(handlers)) continue
-      for (const handler of handlers) {
-        if (isPlainObject(handler) && typeof handler['type'] === 'string') handlerTypes.add(handler['type'])
-      }
+function addInlineHooks(reader: LayoutReader, key: string, tables: ReadonlyArray<Record<string, unknown>>, push: (component: HookComponent) => void): void {
+  const data: Record<string, unknown> = {}
+  for (const table of tables) {
+    for (const [event, groups] of Object.entries(table)) {
+      data[event] = Array.isArray(data[event]) && Array.isArray(groups) ? [...data[event] as unknown[], ...groups] : groups
     }
   }
-  if (events.length === 0) warn('hooks-invalid', 'inline hooks have no event groups')
+  const summary = hookTableSummary(readHookEventTable(data))
+  if (summary.events.length === 0) reader.warn('hooks-invalid', 'inline hooks have no event groups')
   push({
-    id: childId(plugin, 'hooks', 'inline'),
+    id: childId(reader.plugin, 'hooks', 'inline'),
     kind: 'hooks',
     name: 'inline',
     configPath: '',
     inline: data,
-    events: [...new Set(events)].sort(),
-    handlerTypes: [...handlerTypes].sort(),
+    ...summary,
     modules: [],
     description: 'inline hook configuration',
+    ...(reader.manifestFile.length > 0 ? { declaredIn: `${reader.manifestFile}#${key}` } : {}),
   })
-  void root
 }
 
 // ---------------------------------------------------------------------------
@@ -655,14 +746,11 @@ function addInlineHooks(
 /**
  * LSP servers, app connectors, `bin/` executables and install-time user
  * config have no DSH mapping yet. They become `other` components so the gap
- * is visible instead of the plugin looking smaller than it is.
+ * is visible instead of the plugin looking smaller than it is. Each is read
+ * only for a dialect whose contract has it.
  */
-function addUnmapped(
-  root: string,
-  plugin: string,
-  manifest: Record<string, unknown>,
-  push: (component: ForeignComponent) => void,
-): void {
+function addUnmapped(reader: LayoutReader, manifest: Record<string, unknown>, push: (component: ForeignComponent) => void): void {
+  const { root, plugin, contract } = reader
   const add = (originalKind: string, name: string, description: string, path?: string): void => {
     push({
       id: childId(plugin, 'other', `${originalKind}-${name}`),
@@ -673,110 +761,193 @@ function addUnmapped(
       ...(path !== undefined ? { path } : {}),
     })
   }
-  const lsp = isPlainObject(manifest['lspServers']) ? manifest['lspServers'] : readJsonObject(join(root, '.lsp.json'))
-  for (const name of Object.keys(lsp ?? {})) add('lsp-server', kebabCase(name), `LSP server "${name}"`, isFile(join(root, '.lsp.json')) ? '.lsp.json' : undefined)
-  if (isFile(join(root, '.app.json')) || manifest['apps'] !== undefined) add('app-connector', 'apps', 'Hosted app connector; runs only inside its own harness', isFile(join(root, '.app.json')) ? '.app.json' : undefined)
-  if (isDirectory(join(root, 'bin'))) add('bin', 'path', 'Executables the harness adds to PATH for shell tools', 'bin')
+  const lsp = contract.parts.lspServers
+  if (lsp !== undefined) {
+    for (const [name, server] of readNamedMaps(reader, lsp, 'lspServers')) add('lsp-server', kebabCase(name), `LSP server "${name}"`, server.path)
+  }
+  const apps = contract.parts.apps
+  if (apps !== undefined) {
+    const { locations } = partLocations(reader, apps)
+    const file = locations.find(isFile)
+    if (file !== undefined) add('app-connector', 'apps', 'Hosted app connector; runs only inside its own harness', toPosix(relative(root, file)))
+  }
+  // Claude Code's standard layout: "Files here are on the Bash tool's PATH while the plugin is enabled".
+  if (contract.id === 'claude-code' && isDirectory(join(root, 'bin'))) add('bin', 'path', 'Executables the harness adds to PATH for shell tools', 'bin')
   if (isPlainObject(manifest['userConfig'])) add('user-config', 'settings', `Install-time settings: ${Object.keys(manifest['userConfig']).join(', ')}`)
 }
 
 // ---------------------------------------------------------------------------
-// MCP
+// Named maps: MCP and LSP servers
 // ---------------------------------------------------------------------------
 
+/** One named entry of an MCP or LSP map, with the file it is in and, for a manifest key, which key. */
+interface NamedEntry {
+  readonly raw: unknown
+  /** The file it is declared in, relative to the root. */
+  readonly path: string
+  /** `<manifest>#<key>` when declared inline in a manifest. */
+  readonly declaredIn?: string
+}
+
 /**
- * A plugin's MCP servers. A Codex plugin's entries are read as Codex reads
- * them ({@link codexMcpServer}); any server marked `enabled: false` is kept,
- * marked as not started, since no harness starts a server its configuration
- * switches off.
+ * The entries of a part made of named maps (`.mcp.json`, `.lsp.json` and the manifest key), read in the order the
+ * contract gives and combined by name: under `merge` a name declared later replaces the earlier one, under `replace`
+ * a declared value is read instead of the default file. One name is always one entry.
  */
-function addMcp(
-  root: string,
-  plugin: string,
-  manifest: Record<string, unknown>,
-  codex: boolean,
-  push: (component: McpComponent) => void,
-  warn: (code: string, message: string, extra?: Partial<PluginWarning>) => void,
-): void {
-  const maps: Array<{ path: string; data: Record<string, unknown> }> = []
-  for (const file of [join(root, 'mcp.json'), join(root, '.mcp.json')]) {
+function readNamedMaps(reader: LayoutReader, rule: LayoutRule, label: string): Map<string, NamedEntry> {
+  const { root, warn } = reader
+  const entries = new Map<string, NamedEntry>()
+  const take = (map: Record<string, unknown>, path: string, declaredIn?: string): void => {
+    for (const [name, raw] of Object.entries(map)) {
+      const earlier = entries.get(name)
+      if (earlier !== undefined && earlier.path !== path) {
+        warn(`${label === 'mcpServers' ? 'mcp' : 'lsp'}-replaced`, `${label === 'mcpServers' ? 'MCP' : 'LSP'} server "${name}" in ${declaredIn ?? path} replaces the one in ${earlier.declaredIn ?? earlier.path}`, { path, severity: 'info' })
+      }
+      entries.set(name, { raw, path, ...(declaredIn !== undefined ? { declaredIn } : {}) })
+    }
+  }
+  const takeFile = (file: string, key?: string): void => {
+    const relativePath = toPosix(relative(root, file))
+    if (/\.(?:mcpb|dxt)$/iu.test(file)) {
+      warn('mcp-bundle-unsupported', `${key ?? label} names an MCP bundle, which Harness Forge does not unpack: ${relativePath}`, { path: relativePath })
+      return
+    }
     const data = readJsonObject(file)
-    if (data === undefined) continue
-    if (usesAgentMcpSchema(data)) {
-      for (const error of validateAgentMcp(data)) warn('schema-invalid', `${basename(file)}: ${error}`, { path: basename(file) })
+    if (data === undefined) {
+      if (key !== undefined) warn(`${label === 'mcpServers' ? 'mcp' : 'lsp'}-unreadable`, `${key} file is missing or not JSON: ${relativePath}`, { path: relativePath })
+      return
     }
-    const map = isPlainObject(data['mcpServers']) ? data['mcpServers'] : data
-    maps.push({ path: file, data: map })
+    if (label === 'mcpServers' && usesAgentMcpSchema(data)) {
+      for (const error of validateAgentMcp(data)) warn('schema-invalid', `${relativePath}: ${error}`, { path: relativePath })
+    }
+    take(isPlainObject(data[label]) ? data[label] : data, relativePath)
   }
-  const declared = manifest['mcpServers']
-  if (typeof declared === 'string') {
-    const resolved = resolveInside(root, declared)
-    if (resolved === undefined) warn('path-escape', `mcpServers path escapes the plugin root: ${declared}`)
-    else {
-      const data = readJsonObject(resolved)
-      if (data !== undefined) maps.push({ path: resolved, data: isPlainObject(data['mcpServers']) ? data['mcpServers'] : data })
-    }
-  } else if (isPlainObject(declared)) {
-    maps.push({ path: join(root, 'plugin.json'), data: declared })
-  } else if (Array.isArray(declared)) {
-    for (const entry of declared) {
-      if (typeof entry === 'string') {
-        const resolved = resolveInside(root, entry)
-        const data = resolved === undefined ? undefined : readJsonObject(resolved)
-        if (data !== undefined) maps.push({ path: resolved!, data: isPlainObject(data['mcpServers']) ? data['mcpServers'] : data })
-      } else if (isPlainObject(entry)) {
-        maps.push({ path: join(root, 'plugin.json'), data: entry })
+  const declared = declaredPart(reader, rule)
+  if (declared === undefined || rule.combine === 'merge' || rule.combine === 'fixed') {
+    for (const location of rule.defaults) if (isFile(join(root, location))) takeFile(join(root, location))
+  }
+  if (declared === undefined) return entries
+  const inline = reader.manifestFile.length > 0 ? reader.manifestFile : 'plugin.json'
+  const declaredIn = `${inline}#${declared.key}`
+  const files: string[] = []
+  const one = (value: unknown): void => {
+    if (typeof value === 'string') {
+      if (/^https?:\/\//iu.test(value)) {
+        warn('mcp-bundle-unsupported', `${declared.key} names an MCP bundle URL, which Harness Forge does not download: ${value}`)
+        return
       }
+      const resolved = resolveInside(root, value)
+      if (resolved === undefined) warn('path-escape', `${declared.key} path escapes the plugin root: ${value}`)
+      else {
+        files.push(resolved)
+        takeFile(resolved, declared.key)
+      }
+    } else if (isPlainObject(value)) {
+      take(value, inline, declaredIn)
     }
   }
+  if (Array.isArray(declared.value) && rule.shapes.includes('mixed-array')) for (const value of declared.value) one(value)
+  else one(declared.value)
+  if (rule.combine === 'replace') noteIgnoredDefault(reader, rule, declared.key, files)
+  return entries
+}
+
+/**
+ * A plugin's MCP servers, one per declared name (see {@link readNamedMaps}).
+ * A Codex plugin's entries are read as Codex reads them ({@link codexMcpServer});
+ * any server marked `enabled: false` is kept, marked as not started, since no
+ * harness starts a server its configuration switches off.
+ */
+function addMcp(reader: LayoutReader, codex: boolean, push: (component: McpComponent) => void): void {
+  const rule = reader.contract.parts.mcpServers
+  if (rule === undefined) return
+  const { plugin, warn } = reader
+  // Names differ, but two may register as the same (`cua_repl`, `cua-repl`): the later one gets a suffix.
   const seen = new Set<string>()
-  const seenMaps = new Set<string>()
-  const seenConfigs = new Set<string>()
-  for (const map of maps) {
-    if (seenMaps.has(map.path)) continue
-    seenMaps.add(map.path)
-    for (const [name, raw] of Object.entries(map.data)) {
-      if (!isPlainObject(raw)) {
-        warn('mcp-invalid', `MCP server "${name}" is not an object`)
-        continue
-      }
-      const configText = JSON.stringify(raw)
-      const configKey = `${name}\0${configText}`
-      if (seenConfigs.has(configKey)) continue
-      seenConfigs.add(configKey)
-      const serverName = uniqueName(name, seen, `${plugin}:${map.path}:${name}`)
-      seen.add(serverName)
-      const id = childId(plugin, 'mcp', serverName)
-      const path = toPosix(relative(root, map.path))
-      if (codex) {
-        push(codexMcpServer(raw, { id, name: serverName, declaredName: name, path, scope: 'plugin', disabledCode: 'disabled-in-plugin' }))
-        continue
-      }
-      const transport = mcpTransport(raw)
-      const command = stringField(raw, 'command')
-      const url = stringField(raw, 'url')
-      const args = stringArrayField(raw, 'args')
-      const env = stringRecord(raw['env'])
-      const headers = stringRecord(raw['headers'])
-      const cwd = stringField(raw, 'cwd')
-      push({
-        id,
-        kind: 'mcp',
-        name: serverName,
-        declaredName: name,
-        path,
-        description: stringField(raw, 'description') ?? `${transport} MCP server`,
-        transport,
-        ...(command !== undefined ? { command } : {}),
-        ...(args.length > 0 ? { args } : {}),
-        ...(env !== undefined ? { env } : {}),
-        ...(cwd !== undefined ? { cwd } : {}),
-        ...(url !== undefined ? { url } : {}),
-        ...(headers !== undefined ? { headers } : {}),
-        ...(raw['enabled'] === false ? { notStarted: notStartedBy('disabled-in-plugin') } : {}),
-      })
+  for (const [name, entry] of readNamedMaps(reader, rule, 'mcpServers')) {
+    const raw = entry.raw
+    if (!isPlainObject(raw)) {
+      warn('mcp-invalid', `MCP server "${name}" is not an object`)
+      continue
     }
+    const serverName = uniqueName(name, seen, `${plugin}:${entry.path}:${name}`)
+    seen.add(serverName)
+    const id = childId(plugin, 'mcp', serverName)
+    const provenance = entry.declaredIn !== undefined ? { declaredIn: entry.declaredIn } : {}
+    if (codex) {
+      push({ ...codexMcpServer(raw, { id, name: serverName, declaredName: name, path: entry.path, scope: 'plugin', disabledCode: 'disabled-in-plugin' }), ...provenance })
+      continue
+    }
+    const transport = mcpTransport(raw)
+    const undeclared = reader.contract.id === 'claude-code' ? undeclaredOptionRefs(raw, reader.manifest, name) : []
+    const notStarted = raw['enabled'] === false ? notStartedBy('disabled-in-plugin')
+      : noUrl(raw, transport) ? notStartedBy('no-url')
+        : transport === 'stdio' && stringField(raw, 'command') === undefined ? notStartedBy('no-command')
+          : transport === 'unknown' ? notStartedBy('unknown-transport')
+            : undeclared.length > 0 ? undeclaredOptions(undeclared) : undefined
+    const command = stringField(raw, 'command')
+    const url = stringField(raw, 'url')
+    const args = stringArrayField(raw, 'args')
+    const env = stringRecord(raw['env'])
+    const headers = stringRecord(raw['headers'])
+    const cwd = stringField(raw, 'cwd')
+    push({
+      id,
+      kind: 'mcp',
+      name: serverName,
+      declaredName: name,
+      path: entry.path,
+      ...provenance,
+      description: stringField(raw, 'description') ?? `${transport} MCP server`,
+      transport,
+      ...(command !== undefined ? { command } : {}),
+      ...(args.length > 0 ? { args } : {}),
+      ...(env !== undefined ? { env } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(url !== undefined ? { url } : {}),
+      ...(headers !== undefined ? { headers } : {}),
+      ...(notStarted !== undefined ? { notStarted } : {}),
+    })
   }
+}
+
+/** A `${user_config.KEY}` reference. */
+const USER_CONFIG_REF = /\$\{user_config\.([A-Za-z_][A-Za-z0-9_]*)\}/gu
+
+/**
+ * The `${user_config.KEY}` references in a server's configuration that name no option: "a `${user_config.KEY}`
+ * reference to an option the manifest doesn't declare" is one of the errors Claude Code reports
+ * (https://code.claude.com/docs/en/plugins/manifest-reference.md#validate-the-manifest). An option is declared in the
+ * manifest's `userConfig`, or in the `userConfig` of a channel whose `server` this is ("Saved values substitute into
+ * `${user_config.KEY}` references in the server's `env`", #channels).
+ */
+function undeclaredOptionRefs(raw: Record<string, unknown>, manifest: Record<string, unknown>, server: string): string[] {
+  const channels = Array.isArray(manifest['channels']) ? manifest['channels'].filter(isPlainObject) : []
+  const declared = new Set([manifest['userConfig'], ...channels.filter(channel => channel['server'] === server).map(channel => channel['userConfig'])]
+    .flatMap(options => isPlainObject(options) ? Object.keys(options) : []))
+  const texts = ['command', 'url', 'cwd'].map(key => stringField(raw, key)).concat(stringArrayField(raw, 'args'), Object.values(stringRecord(raw['env']) ?? {}), Object.values(stringRecord(raw['headers']) ?? {}))
+  const keys = texts.flatMap(text => text === undefined ? [] : [...text.matchAll(USER_CONFIG_REF)].map(match => match[1] ?? ''))
+  return [...new Set(keys)].filter(key => !declared.has(key))
+}
+
+/** Not started: the server would run with the references as written, or ask for options the plugin never declared. */
+function undeclaredOptions(keys: readonly string[]): NonNullable<McpComponent['notStarted']> {
+  const base = notStartedBy('user-config-undeclared')
+  return { ...base, detail: base.detail.replace('${user_config.KEY}', keys.map(key => `\${user_config.${key}}`).join(', ')) }
+}
+
+/** The remote transports, which connect to a `url`. */
+const REMOTE_TYPES = new Set(['http', 'streamable-http', 'streamableHttp', 'sse', 'ws'])
+
+/**
+ * A remote server with an empty or missing `url`: "A remote server whose configuration has an empty `url` shows as
+ * `not configured` … and Claude Code doesn't attempt to connect to it. A plugin can include a placeholder entry like
+ * this for a connector you configure later" (https://code.claude.com/docs/en/mcp#connection-failures-and-unconfigured-servers).
+ */
+function noUrl(raw: Record<string, unknown>, transport: McpComponent['transport']): boolean {
+  const declared = stringField(raw, 'type') ?? stringField(raw, 'transport')
+  const remote = (declared !== undefined && REMOTE_TYPES.has(declared)) || (transport === 'unknown' && 'url' in raw)
+  return remote && stringField(raw, 'command') === undefined && (stringField(raw, 'url') ?? '').trim().length === 0
 }
 
 function mcpTransport(raw: Record<string, unknown>): McpComponent['transport'] {
@@ -798,15 +969,24 @@ function stringRecord(value: unknown): Readonly<Record<string, string>> | undefi
 // UI / workflows / monitors
 // ---------------------------------------------------------------------------
 
-function addUi(
-  root: string,
-  plugin: string,
-  manifest: Record<string, unknown>,
-  kind: ManifestKind,
-  push: (component: UiComponent) => void,
-  warn: (code: string, message: string, extra?: Partial<PluginWarning>) => void,
-): void {
-  const add = (surface: UiComponent['surface'], path: string, name: string): void => {
+/** The UI parts a contract may list, with the surface each becomes and the files that count in a directory. */
+const UI_PARTS: ReadonlyArray<{ readonly part: LayoutPart; readonly surface: UiComponent['surface']; readonly file: RegExp }> = [
+  { part: 'outputStyles', surface: 'output-style', file: /\.md$/u },
+  { part: 'themes', surface: 'theme', file: /\.json$/u },
+  { part: 'workflows', surface: 'workflow', file: /\.js$/u },
+  { part: 'monitors', surface: 'monitor', file: /\.json$/u },
+]
+
+/**
+ * Why a `statusLine` in a plugin manifest is not a part: Claude Code's manifest fields have none, and it strips an
+ * unrecognized top-level key (https://code.claude.com/docs/en/plugins/manifest-reference.md#unrecognized-fields).
+ * A plugin's status line is real only when the person's own settings point at it (an installer that writes them).
+ */
+export const STATUSLINE_NOT_READ = 'statusLine in plugin.json is not read by Claude Code; a status line comes from your own settings'
+
+function addUi(reader: LayoutReader, manifest: Record<string, unknown>, kind: ManifestKind, push: (component: UiComponent) => void): void {
+  const { root, plugin } = reader
+  const add = (surface: UiComponent['surface'], path: string, name: string, declaredIn?: string): void => {
     const inside = path.length > 0 && isInsideRoot(root, path)
     const relativePath = inside ? toPosix(relative(root, path)) : undefined
     // A plugin's one status line is "statusline", not "statusline-statusline".
@@ -818,20 +998,31 @@ function addUi(
       surface,
       ...(relativePath !== undefined ? { path: relativePath } : {}),
       ...(inside ? { specPath: path } : {}),
+      ...(declaredIn !== undefined ? { declaredIn } : {}),
       description: surface,
     })
   }
-  for (const file of walkFiles(join(root, 'output-styles'), name => name.endsWith('.md'))) add('output-style', file, stem(file))
-  for (const file of walkFiles(join(root, 'themes'), name => name.endsWith('.json'))) add('theme', file, stem(file))
-  for (const file of walkFiles(join(root, 'workflows'), name => name.endsWith('.js'))) add('workflow', file, stem(file))
-  for (const file of walkFiles(join(root, 'monitors'), name => name.endsWith('.json'))) add('monitor', file, stem(file))
-  const statusLine = manifest['statusLine']
-  if (isPlainObject(statusLine)) {
-    const manifestFile = isFile(join(root, '.claude-plugin', 'plugin.json'))
-      ? join(root, '.claude-plugin', 'plugin.json')
-      : join(root, 'plugin.json')
-    add('statusline', isFile(manifestFile) ? manifestFile : '', 'statusline')
-  } else if (kind === 'claude-code') {
+  for (const { part, surface, file } of UI_PARTS) {
+    const rule = reader.contract.parts[part]
+    if (rule === undefined) continue
+    const declared = declaredPart(reader, rule)
+    // Monitors may be declared inline, as the array itself.
+    if (declared !== undefined && Array.isArray(declared.value) && rule.shapes.includes('inline') && declared.value.some(isPlainObject)) {
+      noteIgnoredDefault(reader, rule, declared.key, [])
+      const manifestPath = reader.manifestFile.length > 0 ? join(root, reader.manifestFile) : ''
+      add(surface, manifestPath, 'inline', `${reader.manifestFile}#${declared.key}`)
+      continue
+    }
+    for (const location of partLocations(reader, rule).locations) {
+      if (isFile(location)) add(surface, location, stem(location))
+      else for (const found of walkFiles(location, name => file.test(name))) add(surface, found, stem(found))
+    }
+  }
+  // `statusLine` is no plugin.json field ({@link STATUSLINE_NOT_READ}): "An unrecognized top-level key is stripped".
+  if (manifest['statusLine'] !== undefined) {
+    reader.warn('statusline-not-read', STATUSLINE_NOT_READ, { severity: 'info', ...(reader.manifestFile.length > 0 ? { path: reader.manifestFile } : {}) })
+  }
+  if (kind === 'claude-code') {
     // Plugins cannot set statusLine themselves; one that ships a status line has a script that writes
     // it into the user's settings.json (claude-hud's install.mjs). That script names the surface.
     const installer = walkFiles(root, name => /\.(?:mjs|cjs|js|ts)$/u.test(name), 1)
@@ -841,8 +1032,6 @@ function addUi(
       .find(file => /\bstatusLine\b/u.test(readText(file) ?? '') && /settings\.json/u.test(readText(file) ?? ''))
     if (installer !== undefined) add('statusline', installer, 'statusline')
   }
-  void kind
-  void warn
 }
 
 // ---------------------------------------------------------------------------
@@ -853,7 +1042,6 @@ function addCode(
   root: string,
   plugin: string,
   manifest: Record<string, unknown>,
-  kind: ManifestKind,
   components: readonly ForeignComponent[],
   push: (component: CodeComponent) => void,
   warn: (code: string, message: string, extra?: Partial<PluginWarning>) => void,
@@ -883,7 +1071,6 @@ function addCode(
       })
     }
   }
-  void kind
 }
 
 // ---------------------------------------------------------------------------
