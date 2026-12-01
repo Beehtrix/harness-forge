@@ -12,7 +12,7 @@ import { conditionMatches } from '../condition.js'
 import type { CommandHandler, HookHandler } from '../config.js'
 import { matcherSelects } from '../matcher.js'
 import { appendNotice, terminalNotification, type HookNotice } from '../notice.js'
-import { contextsOf, decodeAsyncRun, decodeRun, specific, type Decoded } from '../output.js'
+import { asyncMarkerRest, contextsOf, decodeAsyncRun, decodeRun, specific, type Decoded } from '../output.js'
 import { HandlerRunner, type HandlerOutcome, type HandlerPlaces } from '../runner.js'
 import { TranscriptMirror } from '../transcript.js'
 import { foreignResponse, foreignTool, type ForeignTool, type HookDialect } from '../vocabulary.js'
@@ -247,6 +247,14 @@ export class HookEngine {
       return undefined
     }
     const outcome = await execute()
+    // A Claude Code hook that prints the `{"async": true}` line first runs as a background hook (see `asyncMarkerRest`).
+    const marker = handler.type === 'command' && source.dialect === 'claude-code' && outcome.failure?.kind !== 'cancelled' ? asyncMarkerRest(outcome.stdout) : undefined
+    if (marker !== undefined) {
+      const decoded = decodeAsyncRun(occurrence.event, source.dialect, { ...outcome, stdout: marker.response })
+      record(outcome, decoded)
+      if (agent !== undefined) this.deliverAsync(agent, source, handler as CommandHandler, occurrence.event, decoded, outcome)
+      return undefined
+    }
     const decoded = decodeRun(occurrence.event, source.dialect, outcome)
     record(outcome, decoded)
     if (decoded.cancelled === true) return undefined
