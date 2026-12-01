@@ -271,6 +271,41 @@ describe('an MCP server that uses ${user_config.KEY} (manifest-reference.md#user
   })
 })
 
+describe('a hook that uses ${user_config.KEY} (manifest-reference.md#validate-the-manifest)', () => {
+  const hooks = (args: string[], command = 'node'): string => JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command, args }] }] } })
+  const OTHER = '{"name":"p","userConfig":{"other":{"type":"string","title":"O","description":"O"}}}'
+  const hooksOf = (plugin: ReturnType<typeof scanPlugin>['plugin']) => plugin.components.find(component => component.kind === 'hooks')
+
+  it('is not started, and not possible, when an exec-form arg names an option the manifest does not declare', () => {
+    const plugin = scanPlugin(tree({ '.claude-plugin/plugin.json': OTHER, 'hooks/hooks.json': hooks(['${CLAUDE_PLUGIN_ROOT}/run.js', '${user_config.token}', '${user_config.region}', '${user_config.other}']) }), { source: 'claude-code' }).plugin
+    expect(hooksOf(plugin)).toMatchObject({ notStarted: { reason: 'unsupported', code: 'user-config-undeclared', detail: expect.stringContaining('${user_config.token}, ${user_config.region}') } })
+    expect(hooksOf(plugin)).toMatchObject({ notStarted: { detail: expect.not.stringContaining('${user_config.other}') } })
+    const gaps = assess(plugin).gaps.filter(gap => gap.componentId === hooksOf(plugin)?.id)
+    expect(gaps).toEqual([expect.objectContaining({ kind: 'external-requirement', summary: expect.stringContaining('${user_config.token}, ${user_config.region}'), suggestedAction: 'skip' })])
+    expect(core.planPlugin(plugin).actions.find(action => action.kind === 'mount-hooks')?.description).toContain('unstarted')
+  })
+
+  it('is not started when the command itself names an undeclared option, in an inline hooks object of the manifest', () => {
+    const manifest = { name: 'p', hooks: { Stop: [{ hooks: [{ type: 'command', command: '${user_config.runner}' }] }] } }
+    const plugin = scanPlugin(tree({ '.claude-plugin/plugin.json': JSON.stringify(manifest) }), { source: 'claude-code' }).plugin
+    expect(hooksOf(plugin)).toMatchObject({ notStarted: { code: 'user-config-undeclared', detail: expect.stringContaining('${user_config.runner}') } })
+  })
+
+  it('still runs when the option is declared, or the hook uses none', () => {
+    const declared = '{"name":"p","userConfig":{"token":{"type":"string","title":"T","description":"T","sensitive":true}}}'
+    expect(hooksOf(scanPlugin(tree({ '.claude-plugin/plugin.json': declared, 'hooks/hooks.json': hooks(['run.js', '${user_config.token}']) }), { source: 'claude-code' }).plugin)).not.toHaveProperty('notStarted')
+    const plain = scanPlugin(tree({ '.claude-plugin/plugin.json': OTHER, 'hooks/hooks.json': hooks(['${CLAUDE_PLUGIN_ROOT}/run.js']) }), { source: 'claude-code' }).plugin
+    expect(hooksOf(plain)).not.toHaveProperty('notStarted')
+    expect(assess(plain).gaps.filter(gap => gap.componentId === hooksOf(plain)?.id)).toEqual([])
+    expect(core.planPlugin(plain).actions.find(action => action.kind === 'mount-hooks')?.description).not.toContain('unstarted')
+  })
+
+  it('leaves the MCP server of the same plugin as it was', () => {
+    const plugin = scanPlugin(tree({ '.claude-plugin/plugin.json': OTHER, 'hooks/hooks.json': hooks(['${user_config.token}']), '.mcp.json': JSON.stringify({ mcpServers: { ok: { command: 'node', args: ['s.js'] } } }) }), { source: 'claude-code' }).plugin
+    expect(plugin.components.find(component => component.kind === 'mcp')).not.toHaveProperty('notStarted')
+  })
+})
+
 describe('a source that is itself a marketplace', () => {
   it('is a marketplace, not a plugin, and can be opened as one', () => {
     const root = tree({ '.claude-plugin/marketplace.json': JSON.stringify({ name: 'm', owner: { name: 'o' }, plugins: [{ name: 'x', source: './plugins/x' }] }), 'plugins/x/skills/a/SKILL.md': skill('a') })
